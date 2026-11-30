@@ -7,6 +7,7 @@ license = "MIT"
 readme = "README.md"
 
 [dependencies]
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
 
 [profile.release]
 opt-level = "z"
