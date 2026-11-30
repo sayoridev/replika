@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod indexer;
 mod launcher;
+mod search;
 mod ui;
 
 use eframe::egui;
@@ -8,11 +10,10 @@ use eframe::egui;
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("REPLIKA")
-            .with_inner_size([680.0, 420.0])
+            .with_inner_size([640.0, 420.0])
+            .with_min_inner_size([480.0, 300.0])
             .with_decorations(false)
-            .with_always_on_top()
-            .with_resizable(false),
+            .with_always_on_top(),
         centered: true,
         ..Default::default()
     };

@@ -1,6 +1,8 @@
 use eframe::egui::{self, Color32, Key, Margin, RichText, Stroke, Vec2};
 
-use crate::launcher::{LauncherItem, default_items, filter_items, launch_item};
+use crate::indexer::load_items;
+use crate::launcher::{LauncherItem, launch_item};
+use crate::search::rank_items;
 
 const BG_DARK: Color32 = Color32::from_rgb(12, 13, 15);
 const BG_PANEL: Color32 = Color32::from_rgb(20, 22, 26);
@@ -23,7 +25,7 @@ pub struct ReplikaApp {
 impl ReplikaApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         apply_base_style(&cc.egui_ctx);
-        let items = default_items();
+        let items = load_items();
         let filtered_indices = (0..items.len()).collect();
 
         Self {
@@ -36,7 +38,7 @@ impl ReplikaApp {
     }
 
     fn update_filter(&mut self) {
-        self.filtered_indices = filter_items(&self.items, &self.query);
+        self.filtered_indices = rank_items(&self.items, &self.query);
         if self.filtered_indices.is_empty() {
             self.selected = 0;
         } else if self.selected >= self.filtered_indices.len() {
@@ -197,20 +199,36 @@ impl eframe::App for ReplikaApp {
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(&item.name)
-                                            .monospace()
-                                            .strong()
-                                            .color(TEXT_PRIMARY),
+                                    let total_w = ui.available_width();
+                                    let name_w = (total_w * 0.62).max(120.0);
+
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(name_w, 18.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&item.name)
+                                                        .monospace()
+                                                        .strong()
+                                                        .color(TEXT_PRIMARY),
+                                                )
+                                                .truncate(),
+                                            );
+                                        },
                                     );
+
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            ui.label(
-                                                RichText::new(&item.description)
-                                                    .monospace()
-                                                    .size(11.5)
-                                                    .color(TEXT_MUTED),
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&item.description)
+                                                        .monospace()
+                                                        .size(11.5)
+                                                        .color(TEXT_MUTED),
+                                                )
+                                                .truncate(),
                                             );
                                         },
                                     );
