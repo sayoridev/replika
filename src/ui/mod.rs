@@ -1,5 +1,6 @@
 use eframe::egui::{self, Color32, Key, Margin, RichText, Stroke, Vec2};
 
+use crate::history::LaunchHistory;
 use crate::indexer::load_items;
 use crate::launcher::{LauncherItem, launch_item};
 use crate::search::rank_items;
@@ -17,6 +18,7 @@ const PAGE_STEP: usize = 5;
 pub struct ReplikaApp {
     query: String,
     items: Vec<LauncherItem>,
+    history: LaunchHistory,
     filtered_indices: Vec<usize>,
     selected: usize,
     status_error: Option<String>,
@@ -26,11 +28,13 @@ impl ReplikaApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         apply_base_style(&cc.egui_ctx);
         let items = load_items();
+        let history = LaunchHistory::load();
         let filtered_indices = (0..items.len()).collect();
 
         Self {
             query: String::new(),
             items,
+            history,
             filtered_indices,
             selected: 0,
             status_error: None,
@@ -38,7 +42,7 @@ impl ReplikaApp {
     }
 
     fn update_filter(&mut self) {
-        self.filtered_indices = rank_items(&self.items, &self.query);
+        self.filtered_indices = rank_items(&self.items, &self.query, &self.history);
         if self.filtered_indices.is_empty() {
             self.selected = 0;
         } else if self.selected >= self.filtered_indices.len() {
@@ -100,7 +104,11 @@ impl ReplikaApp {
         if let Some(&item_idx) = self.filtered_indices.get(self.selected) {
             let item = &self.items[item_idx];
             match launch_item(item) {
-                Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                Ok(()) => {
+                    self.history.record_launch(&item.name);
+                    let _ = self.history.save();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
                 Err(err) => {
                     self.status_error = Some(format!("Failed to launch {}: {err}", item.name));
                 }
