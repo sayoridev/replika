@@ -1,0 +1,16 @@
+[package]
+name = "replika"
+version = "0.1.0"
+edition = "2024"
+description = "A fast, keyboard-first, rofi-inspired application launcher for Windows with a SIGNALIS-inspired UI"
+license = "MIT"
+readme = "README.md"
+
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
