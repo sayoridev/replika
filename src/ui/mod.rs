@@ -1,5 +1,6 @@
 use eframe::egui::{self, Color32, Key, Margin, RichText, Stroke, Vec2};
 
+use crate::commands::{QuickAction, open_url, resolve_command};
 use crate::history::LaunchHistory;
 use crate::indexer::load_items;
 use crate::launcher::{LauncherItem, launch_item};
@@ -19,9 +20,11 @@ pub struct ReplikaApp {
     query: String,
     items: Vec<LauncherItem>,
     history: LaunchHistory,
+    quick_action: Option<QuickAction>,
     filtered_indices: Vec<usize>,
     selected: usize,
-    status_error: Option<String>,
+    scroll_to_selected: bool,
+    status_message: Option<String>,
 }
 
 impl ReplikaApp {
@@ -29,29 +32,38 @@ impl ReplikaApp {
         apply_base_style(&cc.egui_ctx);
         let items = load_items();
         let history = LaunchHistory::load();
-        let filtered_indices = (0..items.len()).collect();
+        let filtered_indices = rank_items(&items, "", &history);
 
         Self {
             query: String::new(),
             items,
             history,
+            quick_action: None,
             filtered_indices,
             selected: 0,
-            status_error: None,
+            scroll_to_selected: false,
+            status_message: None,
         }
+    }
+
+    fn total_results(&self) -> usize {
+        self.filtered_indices.len() + usize::from(self.quick_action.is_some())
     }
 
     fn update_filter(&mut self) {
+        self.quick_action = resolve_command(&self.query);
         self.filtered_indices = rank_items(&self.items, &self.query, &self.history);
-        if self.filtered_indices.is_empty() {
+        let total = self.total_results();
+        if total == 0 {
             self.selected = 0;
-        } else if self.selected >= self.filtered_indices.len() {
-            self.selected = self.filtered_indices.len() - 1;
+        } else if self.selected >= total {
+            self.selected = total - 1;
         }
+        self.scroll_to_selected = true;
     }
 
     fn handle_keyboard(&mut self, ctx: &egui::Context) {
-        let len = self.filtered_indices.len();
+        let len = self.total_results();
 
         let (escape, enter, down, up, page_down, page_up, home, end) = ctx.input(|i| {
             let ctrl = i.modifiers.ctrl;
@@ -77,6 +89,8 @@ impl ReplikaApp {
             return;
         }
 
+        let prev_selected = self.selected;
+
         if down {
             self.selected = (self.selected + 1) % len;
         } else if up {
@@ -95,13 +109,37 @@ impl ReplikaApp {
             self.selected = len - 1;
         }
 
+        if self.selected != prev_selected {
+            self.scroll_to_selected = true;
+        }
+
         if enter {
             self.execute_selected(ctx);
         }
     }
 
     fn execute_selected(&mut self, ctx: &egui::Context) {
-        if let Some(&item_idx) = self.filtered_indices.get(self.selected) {
+        if let Some(action) = self.quick_action.as_ref().filter(|_| self.selected == 0) {
+            match action {
+                QuickAction::CopyText { value, .. } => {
+                    ctx.copy_text(value.clone());
+                    self.status_message = Some(format!("COPIED: {value}"));
+                }
+                QuickAction::OpenUrl { url, .. } => match open_url(url) {
+                    Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                    Err(err) => {
+                        self.status_message = Some(format!("Failed to open URL: {err}"));
+                    }
+                },
+            }
+            return;
+        }
+
+        let offset = usize::from(self.quick_action.is_some());
+        if let Some(&item_idx) = self
+            .filtered_indices
+            .get(self.selected.saturating_sub(offset))
+        {
             let item = &self.items[item_idx];
             match launch_item(item) {
                 Ok(()) => {
@@ -110,11 +148,67 @@ impl ReplikaApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
                 Err(err) => {
-                    self.status_error = Some(format!("Failed to launch {}: {err}", item.name));
+                    self.status_message = Some(format!("Failed to launch {}: {err}", item.name));
                 }
             }
         }
     }
+}
+
+fn render_row(
+    ui: &mut egui::Ui,
+    title: &str,
+    description: &str,
+    is_selected: bool,
+    title_color: Color32,
+) -> egui::Response {
+    let row_fill = if is_selected { BG_SELECTED } else { BG_PANEL };
+    let row_stroke = if is_selected {
+        Stroke::new(1.0_f32, ACCENT_RED)
+    } else {
+        Stroke::new(1.0_f32, Color32::TRANSPARENT)
+    };
+
+    let row_frame = egui::Frame::new()
+        .fill(row_fill)
+        .stroke(row_stroke)
+        .inner_margin(Margin::symmetric(10, 7));
+
+    row_frame
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let total_w = ui.available_width();
+                let name_w = (total_w * 0.62).max(120.0);
+
+                ui.allocate_ui_with_layout(
+                    Vec2::new(name_w, 18.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(title).monospace().strong().color(title_color),
+                            )
+                            .truncate(),
+                        );
+                    },
+                );
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(description)
+                                .monospace()
+                                .size(11.5)
+                                .color(TEXT_MUTED),
+                        )
+                        .truncate(),
+                    );
+                });
+            });
+        })
+        .response
+        .interact(egui::Sense::click())
 }
 
 impl eframe::App for ReplikaApp {
@@ -136,14 +230,10 @@ impl eframe::App for ReplikaApp {
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
-                        RichText::new(format!(
-                            "{} / {}",
-                            self.filtered_indices.len(),
-                            self.items.len()
-                        ))
-                        .monospace()
-                        .size(11.0)
-                        .color(TEXT_MUTED),
+                        RichText::new(format!("{} / {}", self.total_results(), self.items.len()))
+                            .monospace()
+                            .size(11.0)
+                            .color(TEXT_MUTED),
                     );
                 });
             });
@@ -153,7 +243,7 @@ impl eframe::App for ReplikaApp {
             let input_response = ui.add_sized(
                 Vec2::new(ui.available_width(), 34.0),
                 egui::TextEdit::singleline(&mut self.query)
-                    .hint_text("Type to search applications...")
+                    .hint_text("Search apps, math (2+2), or web (g / gh / yt)...")
                     .font(egui::TextStyle::Monospace)
                     .margin(Margin::symmetric(10, 8)),
             );
@@ -161,14 +251,14 @@ impl eframe::App for ReplikaApp {
             input_response.request_focus();
 
             if input_response.changed() {
-                self.status_error = None;
+                self.status_message = None;
                 self.update_filter();
             }
 
             ui.add_space(10.0);
 
-            if let Some(err) = &self.status_error {
-                ui.label(RichText::new(err).monospace().size(12.0).color(ACCENT_RED));
+            if let Some(msg) = &self.status_message {
+                ui.label(RichText::new(msg).monospace().size(12.0).color(ACCENT_RED));
                 ui.add_space(6.0);
             }
 
@@ -177,7 +267,7 @@ impl eframe::App for ReplikaApp {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    if self.filtered_indices.is_empty() {
+                    if self.total_results() == 0 {
                         ui.add_space(12.0);
                         ui.label(
                             RichText::new("NO MATCHING ENTRIES")
@@ -187,76 +277,56 @@ impl eframe::App for ReplikaApp {
                         return;
                     }
 
-                    for (pos, &item_idx) in self.filtered_indices.iter().enumerate() {
-                        let item = &self.items[item_idx];
-                        let is_selected = pos == self.selected;
+                    if let Some(action) = self.quick_action.clone() {
+                        let is_selected = self.selected == 0;
+                        let response = render_row(
+                            ui,
+                            action.title(),
+                            action.description(),
+                            is_selected,
+                            ACCENT_RED,
+                        );
 
-                        let row_fill = if is_selected { BG_SELECTED } else { BG_PANEL };
-                        let row_stroke = if is_selected {
-                            Stroke::new(1.0_f32, ACCENT_RED)
-                        } else {
-                            Stroke::new(1.0_f32, Color32::TRANSPARENT)
-                        };
-
-                        let row_frame = egui::Frame::new()
-                            .fill(row_fill)
-                            .stroke(row_stroke)
-                            .inner_margin(Margin::symmetric(10, 7));
-
-                        let response = row_frame
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    let total_w = ui.available_width();
-                                    let name_w = (total_w * 0.62).max(120.0);
-
-                                    ui.allocate_ui_with_layout(
-                                        Vec2::new(name_w, 18.0),
-                                        egui::Layout::left_to_right(egui::Align::Center),
-                                        |ui| {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(&item.name)
-                                                        .monospace()
-                                                        .strong()
-                                                        .color(TEXT_PRIMARY),
-                                                )
-                                                .truncate(),
-                                            );
-                                        },
-                                    );
-
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(&item.description)
-                                                        .monospace()
-                                                        .size(11.5)
-                                                        .color(TEXT_MUTED),
-                                                )
-                                                .truncate(),
-                                            );
-                                        },
-                                    );
-                                });
-                            })
-                            .response
-                            .interact(egui::Sense::click());
-
-                        if is_selected {
+                        if is_selected && self.scroll_to_selected {
                             response.scroll_to_me(Some(egui::Align::Center));
                         }
 
                         if response.clicked() {
-                            self.selected = pos;
-                            clicked_idx = Some(pos);
+                            self.selected = 0;
+                            clicked_idx = Some(0);
+                        }
+
+                        ui.add_space(4.0);
+                    }
+
+                    let offset = usize::from(self.quick_action.is_some());
+                    for (pos, &item_idx) in self.filtered_indices.iter().enumerate() {
+                        let display_idx = pos + offset;
+                        let item = &self.items[item_idx];
+                        let is_selected = display_idx == self.selected;
+
+                        let response = render_row(
+                            ui,
+                            &item.name,
+                            &item.description,
+                            is_selected,
+                            TEXT_PRIMARY,
+                        );
+
+                        if is_selected && self.scroll_to_selected {
+                            response.scroll_to_me(Some(egui::Align::Center));
+                        }
+
+                        if response.clicked() {
+                            self.selected = display_idx;
+                            clicked_idx = Some(display_idx);
                         }
 
                         ui.add_space(4.0);
                     }
                 });
+
+            self.scroll_to_selected = false;
 
             if clicked_idx.is_some() {
                 self.execute_selected(ctx);
