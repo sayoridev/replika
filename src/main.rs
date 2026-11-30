@@ -5,6 +5,7 @@ mod history;
 mod indexer;
 mod launcher;
 mod search;
+mod system;
 mod ui;
 
 use eframe::egui;
