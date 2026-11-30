@@ -1,15 +1,29 @@
+use crate::history::LaunchHistory;
 use crate::launcher::LauncherItem;
 
-pub fn rank_items(items: &[LauncherItem], query: &str) -> Vec<usize> {
+pub fn rank_items(items: &[LauncherItem], query: &str, history: &LaunchHistory) -> Vec<usize> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
-        return (0..items.len()).collect();
+        let mut indices: Vec<usize> = (0..items.len()).collect();
+        indices.sort_by(|&idx_a, &idx_b| {
+            let bonus_a = history.frecency_bonus(&items[idx_a].name);
+            let bonus_b = history.frecency_bonus(&items[idx_b].name);
+            bonus_b.cmp(&bonus_a).then_with(|| {
+                items[idx_a]
+                    .name
+                    .to_lowercase()
+                    .cmp(&items[idx_b].name.to_lowercase())
+            })
+        });
+        return indices;
     }
 
     let mut scored: Vec<(i32, usize)> = items
         .iter()
         .enumerate()
-        .filter_map(|(idx, item)| score_item(item, trimmed).map(|score| (score, idx)))
+        .filter_map(|(idx, item)| {
+            score_item(item, trimmed).map(|score| (score + history.frecency_bonus(&item.name), idx))
+        })
         .collect();
 
     scored.sort_by(|(score_a, idx_a), (score_b, idx_b)| {
@@ -131,9 +145,11 @@ mod tests {
     }
 
     #[test]
-    fn empty_query_preserves_order() {
+    fn empty_query_prioritizes_frequently_launched_items() {
         let items = vec![make_item("Alpha", "First"), make_item("Beta", "Second")];
-        assert_eq!(rank_items(&items, ""), vec![0, 1]);
+        let mut history = LaunchHistory::default();
+        history.record_launch("Beta");
+        assert_eq!(rank_items(&items, "", &history), vec![1, 0]);
     }
 
     #[test]
@@ -144,7 +160,8 @@ mod tests {
             make_item("Codebase Viewer", "Tools"),
             make_item("C O D E", "Spaced"),
         ];
-        let ranked = rank_items(&items, "code");
+        let history = LaunchHistory::default();
+        let ranked = rank_items(&items, "code", &history);
         assert_eq!(ranked[0], 1); // exact: Code
         assert_eq!(ranked[1], 2); // prefix: Codebase Viewer
         assert_eq!(ranked[2], 0); // substring: My Code Editor
@@ -156,7 +173,8 @@ mod tests {
             make_item("Notepad", "Text editor"),
             make_item("Visual Studio Code", "Development"),
         ];
-        let ranked = rank_items(&items, "vsc");
+        let history = LaunchHistory::default();
+        let ranked = rank_items(&items, "vsc", &history);
         assert_eq!(ranked, vec![1]);
     }
 }
