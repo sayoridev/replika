@@ -1,10 +1,11 @@
-use eframe::egui::{self, Color32, Key, Margin, RichText, Stroke, Vec2};
+use eframe::egui::{self, Color32, Key, Margin, Pos2, RichText, Stroke, Vec2};
 
 use crate::commands::{QuickAction, open_url, resolve_command};
 use crate::history::LaunchHistory;
 use crate::indexer::load_items;
 use crate::launcher::{LauncherItem, launch_item};
 use crate::search::rank_items;
+use crate::system::{SystemEvent, SystemIntegration};
 
 const BG_DARK: Color32 = Color32::from_rgb(12, 13, 15);
 const BG_PANEL: Color32 = Color32::from_rgb(20, 22, 26);
@@ -15,6 +16,12 @@ const TEXT_PRIMARY: Color32 = Color32::from_rgb(228, 230, 235);
 const TEXT_MUTED: Color32 = Color32::from_rgb(132, 138, 148);
 
 const PAGE_STEP: usize = 5;
+const TRAY_MENU_SIZE: Vec2 = Vec2::new(210.0, 96.0);
+
+enum UiMode {
+    Launcher,
+    TrayMenu { focused_once: bool },
+}
 
 pub struct ReplikaApp {
     query: String,
@@ -25,6 +32,10 @@ pub struct ReplikaApp {
     selected: usize,
     scroll_to_selected: bool,
     status_message: Option<String>,
+    system: SystemIntegration,
+    mode: UiMode,
+    launcher_size: Vec2,
+    launcher_pos: Option<Pos2>,
 }
 
 impl ReplikaApp {
@@ -33,6 +44,7 @@ impl ReplikaApp {
         let items = load_items();
         let history = LaunchHistory::load();
         let filtered_indices = rank_items(&items, "", &history);
+        let system = SystemIntegration::init(&cc.egui_ctx);
 
         Self {
             query: String::new(),
@@ -43,6 +55,10 @@ impl ReplikaApp {
             selected: 0,
             scroll_to_selected: false,
             status_message: None,
+            system,
+            mode: UiMode::Launcher,
+            launcher_size: Vec2::new(680.0, 420.0),
+            launcher_pos: None,
         }
     }
 
@@ -60,6 +76,13 @@ impl ReplikaApp {
             self.selected = total - 1;
         }
         self.scroll_to_selected = true;
+    }
+
+    fn restore_launcher_viewport(&self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(self.launcher_size));
+        if let Some(pos) = self.launcher_pos {
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+        }
     }
 
     fn handle_keyboard(&mut self, ctx: &egui::Context) {
@@ -81,7 +104,7 @@ impl ReplikaApp {
         });
 
         if escape {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            self.system.hide_window();
             return;
         }
 
@@ -126,7 +149,7 @@ impl ReplikaApp {
                     self.status_message = Some(format!("COPIED: {value}"));
                 }
                 QuickAction::OpenUrl { url, .. } => match open_url(url) {
-                    Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                    Ok(()) => self.system.hide_window(),
                     Err(err) => {
                         self.status_message = Some(format!("Failed to open URL: {err}"));
                     }
@@ -145,12 +168,92 @@ impl ReplikaApp {
                 Ok(()) => {
                     self.history.record_launch(&item.name);
                     let _ = self.history.save();
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    self.system.hide_window();
                 }
                 Err(err) => {
                     self.status_message = Some(format!("Failed to launch {}: {err}", item.name));
                 }
             }
+        }
+    }
+
+    fn render_tray_menu(&mut self, ctx: &egui::Context) {
+        let (esc, focused) = ctx.input(|i| (i.key_pressed(Key::Escape), i.focused));
+
+        let mut close_menu = esc;
+        if let UiMode::TrayMenu { focused_once } = &mut self.mode {
+            if focused {
+                *focused_once = true;
+            } else if *focused_once {
+                close_menu = true;
+            }
+        }
+
+        let mut do_open = false;
+        let mut do_quit = false;
+        let hotkey_label = self.system.hotkey_label.clone();
+
+        let frame = egui::Frame::new()
+            .fill(BG_DARK)
+            .stroke(Stroke::new(1.0_f32, ACCENT_RED))
+            .inner_margin(Margin::same(8));
+
+        egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
+            ui.label(
+                RichText::new("REPLIKA // SYS")
+                    .monospace()
+                    .size(10.0)
+                    .color(ACCENT_RED),
+            );
+            ui.add_space(6.0);
+
+            let open_btn = ui.add_sized(
+                Vec2::new(ui.available_width(), 26.0),
+                egui::Button::new(
+                    RichText::new(format!("OPEN  [{hotkey_label}]"))
+                        .monospace()
+                        .size(11.5)
+                        .color(TEXT_PRIMARY),
+                )
+                .fill(BG_PANEL)
+                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
+            );
+            if open_btn.clicked() {
+                do_open = true;
+            }
+
+            ui.add_space(4.0);
+
+            let quit_btn = ui.add_sized(
+                Vec2::new(ui.available_width(), 26.0),
+                egui::Button::new(
+                    RichText::new("TERMINATE // QUIT")
+                        .monospace()
+                        .size(11.5)
+                        .color(ACCENT_RED),
+                )
+                .fill(BG_SELECTED)
+                .stroke(Stroke::new(1.0_f32, ACCENT_RED)),
+            );
+            if quit_btn.clicked() {
+                do_quit = true;
+            }
+        });
+
+        if do_quit {
+            std::process::exit(0);
+        } else if do_open {
+            self.mode = UiMode::Launcher;
+            self.restore_launcher_viewport(ctx);
+            self.query.clear();
+            self.status_message = None;
+            self.selected = 0;
+            self.update_filter();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        } else if close_menu {
+            self.mode = UiMode::Launcher;
+            self.restore_launcher_viewport(ctx);
+            self.system.hide_window();
         }
     }
 }
@@ -213,6 +316,48 @@ fn render_row(
 
 impl eframe::App for ReplikaApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if matches!(self.mode, UiMode::Launcher) {
+            ctx.input(|i| {
+                if let Some(inner) = i.viewport().inner_rect {
+                    self.launcher_size = inner.size();
+                }
+                if let Some(outer) = i.viewport().outer_rect {
+                    self.launcher_pos = Some(outer.min);
+                }
+            });
+        }
+
+        for event in self.system.poll_events() {
+            match event {
+                SystemEvent::Shown => {
+                    self.mode = UiMode::Launcher;
+                    self.restore_launcher_viewport(ctx);
+                    self.query.clear();
+                    self.status_message = None;
+                    self.selected = 0;
+                    self.update_filter();
+                }
+                SystemEvent::OpenTrayMenu(phys_x, phys_y) => {
+                    let ppp = ctx.pixels_per_point();
+                    let menu_pos = Pos2::new(
+                        (phys_x / ppp - TRAY_MENU_SIZE.x).max(8.0),
+                        (phys_y / ppp - TRAY_MENU_SIZE.y - 8.0).max(8.0),
+                    );
+                    self.mode = UiMode::TrayMenu {
+                        focused_once: false,
+                    };
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(TRAY_MENU_SIZE));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(menu_pos));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+            }
+        }
+
+        if matches!(self.mode, UiMode::TrayMenu { .. }) {
+            self.render_tray_menu(ctx);
+            return;
+        }
+
         self.handle_keyboard(ctx);
 
         let frame = egui::Frame::new()
