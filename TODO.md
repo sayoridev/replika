@@ -12,4 +12,4 @@
   - System tray icon with left-click toggle and custom *SIGNALIS*-styled menu (`OPEN` and `TERMINATE // QUIT`).
 - [x] **Keyboard Navigation in Tray Menu**: `ArrowUp`/`ArrowDown`, `Enter`, and `Esc` supported inside the custom tray menu (`src/ui/mod.rs`).
 - [x] **Idle CPU & Repaint Audit**: Native `SW_HIDE` window concealment keeps the UI idle until triggered by hotkey or tray interaction.
-- [x] **Release Packaging & Checks**: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, and `cargo build --release` verified (`replika.exe` ~2.79 MiB / 2,922,496 bytes).
+- [x] **Icon Embedding (`winres`), Release Build & Installer**: Embedded `packaging/replika.ico` via `build.rs` and `winres`, verified release build, and compiled `target/installer/REPLIKA-Setup-0.1.0.exe` via Inno Setup.
