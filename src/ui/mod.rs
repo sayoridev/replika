@@ -20,7 +20,7 @@ const TRAY_MENU_SIZE: Vec2 = Vec2::new(210.0, 96.0);
 
 enum UiMode {
     Launcher,
-    TrayMenu { focused_once: bool },
+    TrayMenu { focused_once: bool, selected: usize },
 }
 
 pub struct ReplikaApp {
@@ -178,20 +178,42 @@ impl ReplikaApp {
     }
 
     fn render_tray_menu(&mut self, ctx: &egui::Context) {
-        let (esc, focused) = ctx.input(|i| (i.key_pressed(Key::Escape), i.focused));
+        let (esc, up, down, enter, focused) = ctx.input(|i| {
+            (
+                i.key_pressed(Key::Escape),
+                i.key_pressed(Key::ArrowUp),
+                i.key_pressed(Key::ArrowDown),
+                i.key_pressed(Key::Enter),
+                i.focused,
+            )
+        });
 
         let mut close_menu = esc;
-        if let UiMode::TrayMenu { focused_once } = &mut self.mode {
+        let mut selected = 0;
+
+        if let UiMode::TrayMenu {
+            focused_once,
+            selected: sel,
+        } = &mut self.mode
+        {
             if focused {
                 *focused_once = true;
             } else if *focused_once {
                 close_menu = true;
             }
+
+            if up || down {
+                *sel = 1 - *sel;
+            }
+            selected = *sel;
         }
 
         let mut do_open = false;
         let mut do_quit = false;
         let hotkey_label = self.system.hotkey_label.clone();
+
+        let open_selected = selected == 0;
+        let quit_selected = selected == 1;
 
         let frame = egui::Frame::new()
             .fill(BG_DARK)
@@ -207,16 +229,24 @@ impl ReplikaApp {
             );
             ui.add_space(6.0);
 
+            let open_fill = if open_selected { BG_SELECTED } else { BG_PANEL };
+            let open_stroke = if open_selected {
+                Stroke::new(1.0_f32, ACCENT_RED)
+            } else {
+                Stroke::new(1.0_f32, BORDER_SUBTLE)
+            };
+            let open_prefix = if open_selected { "> " } else { "  " };
+
             let open_btn = ui.add_sized(
                 Vec2::new(ui.available_width(), 26.0),
                 egui::Button::new(
-                    RichText::new(format!("OPEN  [{hotkey_label}]"))
+                    RichText::new(format!("{open_prefix}OPEN [{hotkey_label}]"))
                         .monospace()
                         .size(11.5)
                         .color(TEXT_PRIMARY),
                 )
-                .fill(BG_PANEL)
-                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
+                .fill(open_fill)
+                .stroke(open_stroke),
             );
             if open_btn.clicked() {
                 do_open = true;
@@ -224,21 +254,37 @@ impl ReplikaApp {
 
             ui.add_space(4.0);
 
+            let quit_fill = if quit_selected { BG_SELECTED } else { BG_PANEL };
+            let quit_stroke = if quit_selected {
+                Stroke::new(1.0_f32, ACCENT_RED)
+            } else {
+                Stroke::new(1.0_f32, BORDER_SUBTLE)
+            };
+            let quit_prefix = if quit_selected { "> " } else { "  " };
+
             let quit_btn = ui.add_sized(
                 Vec2::new(ui.available_width(), 26.0),
                 egui::Button::new(
-                    RichText::new("TERMINATE // QUIT")
+                    RichText::new(format!("{quit_prefix}TERMINATE // QUIT"))
                         .monospace()
                         .size(11.5)
                         .color(ACCENT_RED),
                 )
-                .fill(BG_SELECTED)
-                .stroke(Stroke::new(1.0_f32, ACCENT_RED)),
+                .fill(quit_fill)
+                .stroke(quit_stroke),
             );
             if quit_btn.clicked() {
                 do_quit = true;
             }
         });
+
+        if enter && !close_menu {
+            if selected == 0 {
+                do_open = true;
+            } else {
+                do_quit = true;
+            }
+        }
 
         if do_quit {
             std::process::exit(0);
@@ -345,6 +391,7 @@ impl eframe::App for ReplikaApp {
                     );
                     self.mode = UiMode::TrayMenu {
                         focused_once: false,
+                        selected: 0,
                     };
                     ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(TRAY_MENU_SIZE));
                     ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(menu_pos));

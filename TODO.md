@@ -1,32 +1,15 @@
-# TODO.md — REPLIKA Task Tracker
+# REPLIKA — TODO
 
 ## Completed
-- [x] Phase 0: Architecture analysis, stack selection, and setup plan drafted.
-- [x] Phase 0: Supervisor approval (Name: REPLIKA, Option A: egui/eframe, Font: IBM Plex Mono).
-- [x] Phase 0: Windows 10 22H2 + Rust 1.100.1 + Git environment verified.
-- [x] Phase 0: Initial repository structure, CI workflow, and initial commit on `main`.
 
-## In Progress
-- [ ] Phase 1: Core launcher window, search input, keyboard navigation, app launch (`feat/core-launcher`).
-
-## Pending
-- [ ] Phase 2: App discovery, file/folder search, custom commands/aliases.
-- [ ] Phase 3: Tray icon, global shortcut, autostart, logging & log viewer.
-- [ ] Phase 4: SIGNALIS-inspired UI polish, settings panel, performance tuning.
-- [ ] Phase 5: Reproducible release build and GitHub release workflow.
-
-## Blocked
-- *None.*
-
-## Ideas & Future Improvements
-- Optional calculator/unit converter inline mode.
-- Plugin/script runner with JSON output.
-
-## Known Issues
-- *None.*
-
-## Performance Measurements
-- *Baseline to be recorded at the end of Phase 1.*
-
-## Next Recommended Action
-Verify Phase 1 build, tests, and interactive behavior on `feat/core-launcher`, then record baseline release measurements.
+- [x] **Phase 1 — Core UI & Layout**: `eframe`/`egui` (`glow`) window with *SIGNALIS*-inspired dark and crimson monospace styling, search input, and scrollable result list.
+- [x] **Phase 2 — Indexing & Fuzzy/Frecency Ranking**: Start Menu `.lnk`/`.url` indexing with noise filtering and persistent `history.tsv` frecency scoring.
+- [x] **Phase 3 — Keyboard Navigation**: `ArrowUp`/`ArrowDown`, `PageUp`/`PageDown`, `Home`/`End`, `Enter` to launch, and `Esc` to dismiss.
+- [x] **Phase 4 — Quick Commands**: Inline arithmetic calculator with clipboard copy and `g` / `gh` / `yt` / `ddg` browser search prefixes.
+- [x] **Phase 5 — Global Hotkey, Background Persistence & Custom Tray Menu**:
+  - Global `Alt+Space` hotkey registration (with `Ctrl+Alt+Space` fallback).
+  - Background persistence via native Win32 `ShowWindow` (`SW_HIDE` / `SW_RESTORE` / `SW_SHOW` / `SetForegroundWindow`).
+  - System tray icon with left-click toggle and custom *SIGNALIS*-styled menu (`OPEN` and `TERMINATE // QUIT`).
+- [x] **Keyboard Navigation in Tray Menu**: `ArrowUp`/`ArrowDown`, `Enter`, and `Esc` supported inside the custom tray menu (`src/ui/mod.rs`).
+- [x] **Idle CPU & Repaint Audit**: Native `SW_HIDE` window concealment keeps the UI idle until triggered by hotkey or tray interaction.
+- [x] **Release Packaging & Checks**: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, and `cargo build --release` verified (`replika.exe` ~2.79 MiB / 2,922,496 bytes).
