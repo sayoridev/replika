@@ -1,0 +1,22 @@
+You are continuing development on REPLIKA, a fast, keyboard-first, rofi-inspired Windows application launcher written in Rust (edition 2024) by publisher "meoowchan", featuring a restrained SIGNALIS-inspired dark/crimson monospace UI.
+
+Before writing any code, read `ARCHITECTURE.md`, `TODO.md`, `Cargo.toml`, `src/main.rs`, `src/system.rs`, and `src/ui/mod.rs` to align with the existing architecture and constraints.
+
+Strict Engineering Constraints (Do Not Regress):
+1. Zero Heavy Dependencies: Do NOT add `tokio`, `serde`, `toml`, `nucleo-matcher`, `winreg`, or webview/async crates. Keep everything on `std` + `eframe` 0.31 (`glow`, `default_fonts`) + `global-hotkey` + `tray-icon` + `windows-sys` 0.59.
+2. Zero-Idle CPU (~0.0%) & Minimal RAM (~2.5 MB hidden):
+   - NEVER use `ShowWindow(SW_HIDE)` or `egui::ViewportCommand::Visible(false)` to hide the window — in `eframe 0.31`/`winit` on Windows, that skips `App::update()` before consuming the final repaint and causes a 25–30% CPU spin loop.
+   - Preserve the current concealment mechanism in `src/system.rs` (`WS_EX_TOOLWINDOW | WS_EX_LAYERED`, `SetLayeredWindowAttributes` alpha 0/255, off-screen `SetWindowPos` at `-32000, -32000`, and `SetProcessWorkingSetSizeEx` working-set trimming).
+   - Keep `text_cursor.blink = false`, `animation_time = 0.0`, single-shot `needs_focus`, and virtualized list rendering (`ScrollArea::show_rows`).
+3. Quality Gates: Every change must pass `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`.
+
+Current State:
+- Core launcher, Start Menu indexing, fuzzy/frecency ranking (`history.tsv`), inline calculator + web prefixes (`g`, `gh`, `yt`, `ddg`), global hotkey (`Alt+Space`), custom SIGNALIS tray menu, background-first startup, `winres` icon/metadata embedding (`meoowchan`), and Inno Setup installer (`packaging/replika.iss`) are complete.
+
+Next Task:
+Implement Phase 1 of "Planned" in `TODO.md` ("Native Launcher Ergonomics & Behavior"):
+1. Open on the monitor currently containing the mouse cursor (`GetCursorPos` + `MonitorFromPoint` + `GetMonitorInfoW`).
+2. Auto-dismiss the launcher when clicking outside / losing window focus (using the `focused_once` pattern from `TrayMenu`).
+3. Add on-demand index reload via `F5` and `:reload` command.
+
+Ask which file(s) you need to inspect if not yet provided, then implement cleanly and update `TODO.md`.
