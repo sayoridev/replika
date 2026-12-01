@@ -7,6 +7,8 @@ use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx;
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     FindWindowW, SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
 };
@@ -43,6 +45,10 @@ impl SystemIntegration {
         }
     }
 
+    pub fn is_visible(&self) -> bool {
+        self.visible.load(Ordering::SeqCst)
+    }
+
     pub fn poll_events(&self) -> Vec<SystemEvent> {
         let mut events = Vec::new();
         while let Ok(ev) = self.rx.try_recv() {
@@ -74,6 +80,7 @@ fn set_native_visibility(show: bool) {
             SetForegroundWindow(hwnd);
         } else {
             ShowWindow(hwnd, SW_HIDE);
+            SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0);
         }
     }
 }

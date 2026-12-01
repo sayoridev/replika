@@ -16,6 +16,7 @@ const TEXT_PRIMARY: Color32 = Color32::from_rgb(228, 230, 235);
 const TEXT_MUTED: Color32 = Color32::from_rgb(132, 138, 148);
 
 const PAGE_STEP: usize = 5;
+const ROW_HEIGHT: f32 = 34.0;
 const TRAY_MENU_SIZE: Vec2 = Vec2::new(210.0, 96.0);
 
 enum UiMode {
@@ -362,17 +363,6 @@ fn render_row(
 
 impl eframe::App for ReplikaApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if matches!(self.mode, UiMode::Launcher) {
-            ctx.input(|i| {
-                if let Some(inner) = i.viewport().inner_rect {
-                    self.launcher_size = inner.size();
-                }
-                if let Some(outer) = i.viewport().outer_rect {
-                    self.launcher_pos = Some(outer.min);
-                }
-            });
-        }
-
         for event in self.system.poll_events() {
             match event {
                 SystemEvent::Shown => {
@@ -398,6 +388,21 @@ impl eframe::App for ReplikaApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
             }
+        }
+
+        if !self.system.is_visible() {
+            return;
+        }
+
+        if matches!(self.mode, UiMode::Launcher) {
+            ctx.input(|i| {
+                if let Some(inner) = i.viewport().inner_rect {
+                    self.launcher_size = inner.size();
+                }
+                if let Some(outer) = i.viewport().outer_rect {
+                    self.launcher_pos = Some(outer.min);
+                }
+            });
         }
 
         if matches!(self.mode, UiMode::TrayMenu { .. }) {
@@ -440,7 +445,9 @@ impl eframe::App for ReplikaApp {
                     .margin(Margin::symmetric(10, 8)),
             );
 
-            input_response.request_focus();
+            if !input_response.has_focus() {
+                input_response.request_focus();
+            }
 
             if input_response.changed() {
                 self.status_message = None;
@@ -455,68 +462,54 @@ impl eframe::App for ReplikaApp {
             }
 
             let mut clicked_idx: Option<usize> = None;
+            let total_rows = self.total_results();
 
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    if self.total_results() == 0 {
-                        ui.add_space(12.0);
-                        ui.label(
-                            RichText::new("NO MATCHING ENTRIES")
-                                .monospace()
-                                .color(TEXT_MUTED),
-                        );
-                        return;
-                    }
+            let mut scroll_area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+            if self.scroll_to_selected && total_rows > 0 {
+                let target_y = (self.selected as f32 * (ROW_HEIGHT + 4.0) - 100.0).max(0.0);
+                scroll_area = scroll_area.vertical_scroll_offset(target_y);
+            }
 
-                    if let Some(action) = self.quick_action.clone() {
-                        let is_selected = self.selected == 0;
-                        let response = render_row(
+            scroll_area.show_rows(ui, ROW_HEIGHT, total_rows, |ui, row_range| {
+                if total_rows == 0 {
+                    ui.add_space(12.0);
+                    ui.label(
+                        RichText::new("NO MATCHING ENTRIES")
+                            .monospace()
+                            .color(TEXT_MUTED),
+                    );
+                    return;
+                }
+
+                let offset = usize::from(self.quick_action.is_some());
+
+                for display_idx in row_range {
+                    let is_selected = display_idx == self.selected;
+
+                    let response = if let Some(action) =
+                        self.quick_action.as_ref().filter(|_| display_idx == 0)
+                    {
+                        render_row(
                             ui,
                             action.title(),
                             action.description(),
                             is_selected,
                             ACCENT_RED,
-                        );
-
-                        if is_selected && self.scroll_to_selected {
-                            response.scroll_to_me(Some(egui::Align::Center));
-                        }
-
-                        if response.clicked() {
-                            self.selected = 0;
-                            clicked_idx = Some(0);
-                        }
-
-                        ui.add_space(4.0);
-                    }
-
-                    let offset = usize::from(self.quick_action.is_some());
-                    for (pos, &item_idx) in self.filtered_indices.iter().enumerate() {
-                        let display_idx = pos + offset;
+                        )
+                    } else {
+                        let item_idx = self.filtered_indices[display_idx - offset];
                         let item = &self.items[item_idx];
-                        let is_selected = display_idx == self.selected;
+                        render_row(ui, &item.name, &item.description, is_selected, TEXT_PRIMARY)
+                    };
 
-                        let response = render_row(
-                            ui,
-                            &item.name,
-                            &item.description,
-                            is_selected,
-                            TEXT_PRIMARY,
-                        );
-
-                        if is_selected && self.scroll_to_selected {
-                            response.scroll_to_me(Some(egui::Align::Center));
-                        }
-
-                        if response.clicked() {
-                            self.selected = display_idx;
-                            clicked_idx = Some(display_idx);
-                        }
-
-                        ui.add_space(4.0);
+                    if response.clicked() {
+                        self.selected = display_idx;
+                        clicked_idx = Some(display_idx);
                     }
-                });
+
+                    ui.add_space(4.0);
+                }
+            });
 
             self.scroll_to_selected = false;
 

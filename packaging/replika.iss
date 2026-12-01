@@ -1,6 +1,6 @@
 ﻿#define MyAppName "REPLIKA"
 #define MyAppVersion "0.1.0"
-#define MyAppPublisher "REPLIKA"
+#define MyAppPublisher "meoowchan"
 #define MyAppExeName "replika.exe"
 
 [Setup]
@@ -19,6 +19,7 @@ Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
 PrivilegesRequired=lowest
+VersionInfoCompany={#MyAppPublisher}
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
