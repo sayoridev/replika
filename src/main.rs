@@ -7,6 +7,7 @@ mod launcher;
 mod loggers;
 mod search;
 mod system;
+mod theme;
 mod ui;
 
 use eframe::egui;

@@ -41,31 +41,43 @@ pub enum SystemEvent {
 
 pub struct SystemIntegration {
     _hotkey_manager: Option<GlobalHotKeyManager>,
-    _tray_icon: Option<TrayIcon>,
+    tray_icon: Option<TrayIcon>,
     visible: Arc<AtomicBool>,
     rx: Receiver<SystemEvent>,
     pub hotkey_label: String,
 }
 
 impl SystemIntegration {
-    pub fn init(ctx: &egui::Context) -> Self {
+    pub fn init(ctx: &egui::Context, accent_rgb: [u8; 3]) -> Self {
         let _ = PROCESS_START.get_or_init(Instant::now);
         let visible = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
 
         let (hotkey_manager, hotkey_label) =
             setup_hotkey(ctx.clone(), Arc::clone(&visible), tx.clone());
-        let tray_icon = setup_tray(ctx.clone(), Arc::clone(&visible), tx);
+        let tray_icon = setup_tray(ctx.clone(), Arc::clone(&visible), tx, accent_rgb);
 
         set_native_visibility(false);
         loggers::info("SYS", "Window initialized hidden in system tray");
 
         Self {
             _hotkey_manager: hotkey_manager,
-            _tray_icon: tray_icon,
+            tray_icon,
             visible,
             rx,
             hotkey_label,
+        }
+    }
+
+    pub fn update_tray_accent(&self, accent_rgb: [u8; 3]) {
+        let Some(tray) = &self.tray_icon else {
+            return;
+        };
+        let Some(icon) = build_tray_icon(accent_rgb) else {
+            return;
+        };
+        if let Err(err) = tray.set_icon(Some(icon)) {
+            loggers::warn("SYS", format!("Failed to update tray icon: {err}"));
         }
     }
 
@@ -324,6 +336,7 @@ fn setup_tray(
     ctx: egui::Context,
     visible: Arc<AtomicBool>,
     tx: mpsc::Sender<SystemEvent>,
+    accent_rgb: [u8; 3],
 ) -> Option<TrayIcon> {
     TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
         if let TrayIconEvent::Click {
@@ -356,7 +369,7 @@ fn setup_tray(
         }
     }));
 
-    let icon = build_tray_icon()?;
+    let icon = build_tray_icon(accent_rgb)?;
     match TrayIconBuilder::new()
         .with_tooltip("REPLIKA // Left-click: Toggle | Right-click: Menu")
         .with_icon(icon)
@@ -373,9 +386,10 @@ fn setup_tray(
     }
 }
 
-fn build_tray_icon() -> Option<Icon> {
+fn build_tray_icon(accent_rgb: [u8; 3]) -> Option<Icon> {
     const SIZE: u32 = 16;
     let mut rgba = Vec::with_capacity((SIZE * SIZE * 4) as usize);
+    let accent_pixel = [accent_rgb[0], accent_rgb[1], accent_rgb[2], 255];
 
     for y in 0..SIZE {
         for x in 0..SIZE {
@@ -383,7 +397,7 @@ fn build_tray_icon() -> Option<Icon> {
             let is_center = (5..=10).contains(&x) && (5..=10).contains(&y);
 
             let pixel = if is_border || is_center {
-                [214, 58, 52, 255]
+                accent_pixel
             } else {
                 [12, 13, 15, 255]
             };

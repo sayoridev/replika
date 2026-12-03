@@ -7,16 +7,7 @@ use crate::launcher::{LauncherItem, launch_item};
 use crate::loggers::{self, LogEntry, LogLevel};
 use crate::search::rank_items;
 use crate::system::{SystemEvent, SystemIntegration};
-
-const BG_DARK: Color32 = Color32::from_rgb(12, 13, 15);
-const BG_PANEL: Color32 = Color32::from_rgb(20, 22, 26);
-const BG_SELECTED: Color32 = Color32::from_rgb(42, 18, 20);
-const BG_ERR_ROW: Color32 = Color32::from_rgb(40, 16, 18);
-const ACCENT_RED: Color32 = Color32::from_rgb(214, 58, 52);
-const ACCENT_AMBER: Color32 = Color32::from_rgb(224, 172, 64);
-const BORDER_SUBTLE: Color32 = Color32::from_rgb(48, 52, 60);
-const TEXT_PRIMARY: Color32 = Color32::from_rgb(228, 230, 235);
-const TEXT_MUTED: Color32 = Color32::from_rgb(132, 138, 148);
+use crate::theme::Theme;
 
 const PAGE_STEP: usize = 5;
 const ROW_HEIGHT: f32 = 34.0;
@@ -40,6 +31,11 @@ impl LogFilter {
             Self::ErrorOnly => matches!(level, LogLevel::Error),
         }
     }
+}
+
+struct StatusNotice {
+    message: String,
+    is_error: bool,
 }
 
 enum UiMode {
@@ -98,8 +94,9 @@ pub struct ReplikaApp {
     selected: usize,
     scroll_to_selected: bool,
     needs_focus: bool,
-    status_message: Option<String>,
+    status_notice: Option<StatusNotice>,
     system: SystemIntegration,
+    theme: Theme,
     mode: UiMode,
     launcher_size: Vec2,
     log_revision: u64,
@@ -109,7 +106,9 @@ pub struct ReplikaApp {
 
 impl ReplikaApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        apply_base_style(&cc.egui_ctx);
+        let theme = Theme::from_windows();
+        apply_theme_style(&cc.egui_ctx, &theme);
+
         let items = load_items();
         loggers::info(
             "IDX",
@@ -118,7 +117,7 @@ impl ReplikaApp {
         let history = LaunchHistory::load();
         let filtered_indices = rank_items(&items, "", &history);
         let count_label = format!("{} / {}", filtered_indices.len(), items.len());
-        let system = SystemIntegration::init(&cc.egui_ctx);
+        let system = SystemIntegration::init(&cc.egui_ctx, theme.accent_rgb());
         let (log_revision, cached_logs) = loggers::snapshot();
 
         Self {
@@ -131,8 +130,9 @@ impl ReplikaApp {
             selected: 0,
             scroll_to_selected: false,
             needs_focus: false,
-            status_message: None,
+            status_notice: None,
             system,
+            theme,
             mode: UiMode::Launcher {
                 focused_once: false,
             },
@@ -146,6 +146,19 @@ impl ReplikaApp {
     #[inline]
     fn total_results(&self) -> usize {
         self.filtered_indices.len() + usize::from(self.quick_action.is_some())
+    }
+
+    fn refresh_theme(&mut self, ctx: &egui::Context) {
+        let updated = Theme::from_windows_quiet();
+        if updated != self.theme {
+            self.theme = updated;
+            apply_theme_style(ctx, &self.theme);
+            self.system.update_tray_accent(self.theme.accent_rgb());
+            loggers::info(
+                "THM",
+                format!("Windows accent updated to #{}", self.theme.accent_hex()),
+            );
+        }
     }
 
     fn sync_logs(&mut self) {
@@ -173,7 +186,8 @@ impl ReplikaApp {
         self.scroll_to_selected = true;
     }
 
-    fn reload_index(&mut self, clear_query: bool) {
+    fn reload_index(&mut self, ctx: &egui::Context, clear_query: bool) {
+        self.refresh_theme(ctx);
         self.items = load_items();
         loggers::info(
             "IDX",
@@ -185,7 +199,10 @@ impl ReplikaApp {
             self.needs_focus = true;
         }
         self.update_filter();
-        self.status_message = Some(format!("INDEX RELOADED // {} ENTRIES", self.items.len()));
+        self.status_notice = Some(StatusNotice {
+            message: format!("INDEX RELOADED // {} ENTRIES", self.items.len()),
+            is_error: false,
+        });
     }
 
     fn restore_launcher_viewport(&self, ctx: &egui::Context) {
@@ -193,6 +210,7 @@ impl ReplikaApp {
     }
 
     fn open_launcher_from_overlay(&mut self, ctx: &egui::Context) {
+        self.refresh_theme(ctx);
         self.mode = UiMode::Launcher {
             focused_once: false,
         };
@@ -202,7 +220,7 @@ impl ReplikaApp {
         let phys_h = (self.launcher_size.y * ppp).round() as i32;
         SystemIntegration::center_on_cursor_monitor(Some((phys_w, phys_h)));
         self.query.clear();
-        self.status_message = None;
+        self.status_notice = None;
         self.selected = 0;
         self.needs_focus = true;
         self.update_filter();
@@ -212,6 +230,7 @@ impl ReplikaApp {
     }
 
     fn open_log_view(&mut self, ctx: &egui::Context) {
+        self.refresh_theme(ctx);
         self.sync_logs();
         self.log_status_message = None;
         self.mode = UiMode::LogView {
@@ -253,7 +272,7 @@ impl ReplikaApp {
         }
 
         if f5 {
-            self.reload_index(false);
+            self.reload_index(ctx, false);
             return;
         }
 
@@ -296,7 +315,10 @@ impl ReplikaApp {
                 ActiveAction::Command(QuickAction::CopyText { value, .. }) => {
                     ctx.copy_text(value.clone());
                     loggers::info("CMD", format!("Copied value to clipboard: {value}"));
-                    self.status_message = Some(format!("COPIED: {value}"));
+                    self.status_notice = Some(StatusNotice {
+                        message: format!("COPIED: {value}"),
+                        is_error: false,
+                    });
                 }
                 ActiveAction::Command(QuickAction::OpenUrl { url, .. }) => match open_url(url) {
                     Ok(()) => {
@@ -305,11 +327,14 @@ impl ReplikaApp {
                     }
                     Err(err) => {
                         loggers::error("CMD", format!("Failed to open URL '{url}': {err}"));
-                        self.status_message = Some(format!("Failed to open URL: {err}"));
+                        self.status_notice = Some(StatusNotice {
+                            message: format!("Failed to open URL: {err}"),
+                            is_error: true,
+                        });
                     }
                 },
                 ActiveAction::ReloadIndex => {
-                    self.reload_index(true);
+                    self.reload_index(ctx, true);
                 }
             }
             return;
@@ -332,13 +357,17 @@ impl ReplikaApp {
                 }
                 Err(err) => {
                     loggers::error("LCH", format!("Failed to launch '{}': {err}", item.name));
-                    self.status_message = Some(format!("Failed to launch {}: {err}", item.name));
+                    self.status_notice = Some(StatusNotice {
+                        message: format!("Failed to launch {}: {err}", item.name),
+                        is_error: true,
+                    });
                 }
             }
         }
     }
 
     fn render_tray_menu(&mut self, ctx: &egui::Context) {
+        let theme = self.theme;
         let (esc, up, down, enter, focused) = ctx.input(|i| {
             (
                 i.key_pressed(Key::Escape),
@@ -377,8 +406,8 @@ impl ReplikaApp {
         let open_label = format!("OPEN [{}]", self.system.hotkey_label);
 
         let frame = egui::Frame::new()
-            .fill(BG_DARK)
-            .stroke(Stroke::new(1.0_f32, ACCENT_RED))
+            .fill(theme.bg_dark)
+            .stroke(Stroke::new(1.0_f32, theme.accent))
             .inner_margin(Margin::same(8));
 
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
@@ -386,19 +415,25 @@ impl ReplikaApp {
                 RichText::new("REPLIKA // SYS")
                     .monospace()
                     .size(10.0)
-                    .color(ACCENT_RED),
+                    .color(theme.accent),
             );
             ui.add_space(6.0);
 
-            if render_tray_button(ui, &open_label, selected == 0, TEXT_PRIMARY) {
+            if render_tray_button(ui, &theme, &open_label, selected == 0, theme.text_primary) {
                 chosen = Some(0);
             }
             ui.add_space(4.0);
-            if render_tray_button(ui, "VIEW LOGS", selected == 1, TEXT_PRIMARY) {
+            if render_tray_button(ui, &theme, "VIEW LOGS", selected == 1, theme.text_primary) {
                 chosen = Some(1);
             }
             ui.add_space(4.0);
-            if render_tray_button(ui, "TERMINATE // QUIT", selected == 2, ACCENT_RED) {
+            if render_tray_button(
+                ui,
+                &theme,
+                "TERMINATE // QUIT",
+                selected == 2,
+                theme.status_error,
+            ) {
                 chosen = Some(2);
             }
         });
@@ -427,6 +462,7 @@ impl ReplikaApp {
     }
 
     fn render_log_view(&mut self, ctx: &egui::Context) {
+        let theme = self.theme;
         self.sync_logs();
 
         let (mut filter, mut auto_scroll) = match self.mode {
@@ -467,12 +503,11 @@ impl ReplikaApp {
         let mut open_launcher_requested = false;
 
         let frame = egui::Frame::new()
-            .fill(BG_DARK)
-            .stroke(Stroke::new(1.0_f32, ACCENT_RED))
+            .fill(theme.bg_dark)
+            .stroke(Stroke::new(1.0_f32, theme.accent))
             .inner_margin(Margin::same(12));
 
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
-            // Header bar (draggable title + filter toggles)
             ui.horizontal(|ui| {
                 let title_resp = ui.add(
                     egui::Label::new(
@@ -480,7 +515,7 @@ impl ReplikaApp {
                             .monospace()
                             .strong()
                             .size(11.5)
-                            .color(ACCENT_RED),
+                            .color(theme.accent),
                     )
                     .sense(egui::Sense::drag()),
                 );
@@ -496,25 +531,37 @@ impl ReplikaApp {
                     ))
                     .monospace()
                     .size(10.5)
-                    .color(TEXT_MUTED),
+                    .color(theme.text_muted),
                 );
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if render_toolbar_button(ui, "X", false, true) {
+                    if render_toolbar_button(ui, &theme, "X", false, true) {
                         close_requested = true;
                     }
                     ui.add_space(4.0);
-                    if render_toolbar_button(ui, "ERR", filter == LogFilter::ErrorOnly, false) {
+                    if render_toolbar_button(
+                        ui,
+                        &theme,
+                        "ERR",
+                        filter == LogFilter::ErrorOnly,
+                        false,
+                    ) {
                         filter = LogFilter::ErrorOnly;
                     }
-                    if render_toolbar_button(ui, "WRN+", filter == LogFilter::WarnError, false) {
+                    if render_toolbar_button(
+                        ui,
+                        &theme,
+                        "WRN+",
+                        filter == LogFilter::WarnError,
+                        false,
+                    ) {
                         filter = LogFilter::WarnError;
                     }
-                    if render_toolbar_button(ui, "ALL", filter == LogFilter::All, false) {
+                    if render_toolbar_button(ui, &theme, "ALL", filter == LogFilter::All, false) {
                         filter = LogFilter::All;
                     }
                     ui.add_space(4.0);
-                    if render_toolbar_button(ui, "TAIL", auto_scroll, false) {
+                    if render_toolbar_button(ui, &theme, "TAIL", auto_scroll, false) {
                         auto_scroll = !auto_scroll;
                     }
                 });
@@ -522,7 +569,6 @@ impl ReplikaApp {
 
             ui.add_space(8.0);
 
-            // Virtualized log stream
             let list_height = (ui.available_height() - 34.0).max(80.0);
             ui.allocate_ui_with_layout(
                 Vec2::new(ui.available_width(), list_height),
@@ -534,7 +580,7 @@ impl ReplikaApp {
                             RichText::new("NO LOG ENTRIES")
                                 .monospace()
                                 .size(11.5)
-                                .color(TEXT_MUTED),
+                                .color(theme.text_muted),
                         );
                     } else {
                         egui::ScrollArea::vertical()
@@ -548,7 +594,7 @@ impl ReplikaApp {
                                 |ui, row_range| {
                                     for row_idx in row_range {
                                         let entry = &self.cached_logs[filtered_indices[row_idx]];
-                                        render_log_row(ui, entry, row_idx);
+                                        render_log_row(ui, &theme, entry, row_idx);
                                     }
                                 },
                             );
@@ -558,7 +604,6 @@ impl ReplikaApp {
 
             ui.add_space(8.0);
 
-            // Footer bar
             ui.horizontal(|ui| {
                 let status = self
                     .log_status_message
@@ -568,20 +613,20 @@ impl ReplikaApp {
                     RichText::new(status)
                         .monospace()
                         .size(10.0)
-                        .color(TEXT_MUTED),
+                        .color(theme.text_muted),
                 );
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if render_toolbar_button(ui, "CLOSE", false, true) {
+                    if render_toolbar_button(ui, &theme, "CLOSE", false, true) {
                         close_requested = true;
                     }
-                    if render_toolbar_button(ui, "LAUNCHER", false, false) {
+                    if render_toolbar_button(ui, &theme, "LAUNCHER", false, false) {
                         open_launcher_requested = true;
                     }
-                    if render_toolbar_button(ui, "CLEAR", false, false) {
+                    if render_toolbar_button(ui, &theme, "CLEAR", false, false) {
                         clear_requested = true;
                     }
-                    if render_toolbar_button(ui, "COPY", false, false) {
+                    if render_toolbar_button(ui, &theme, "COPY", false, false) {
                         copy_requested = true;
                     }
                 });
@@ -624,12 +669,22 @@ impl ReplikaApp {
     }
 }
 
-fn render_tray_button(ui: &mut egui::Ui, label: &str, selected: bool, text_color: Color32) -> bool {
-    let fill = if selected { BG_SELECTED } else { BG_PANEL };
-    let stroke = if selected {
-        Stroke::new(1.0_f32, ACCENT_RED)
+fn render_tray_button(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    label: &str,
+    selected: bool,
+    text_color: Color32,
+) -> bool {
+    let fill = if selected {
+        theme.bg_selected
     } else {
-        Stroke::new(1.0_f32, BORDER_SUBTLE)
+        theme.bg_panel
+    };
+    let stroke = if selected {
+        Stroke::new(1.0_f32, theme.accent)
+    } else {
+        Stroke::new(1.0_f32, theme.border_subtle)
     };
     let prefix = if selected { "> " } else { "  " };
 
@@ -647,17 +702,27 @@ fn render_tray_button(ui: &mut egui::Ui, label: &str, selected: bool, text_color
     .clicked()
 }
 
-fn render_toolbar_button(ui: &mut egui::Ui, label: &str, active: bool, danger: bool) -> bool {
-    let fill = if active { BG_SELECTED } else { BG_PANEL };
-    let stroke = if active || danger {
-        Stroke::new(1.0_f32, ACCENT_RED)
+fn render_toolbar_button(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    label: &str,
+    active: bool,
+    accented: bool,
+) -> bool {
+    let fill = if active {
+        theme.bg_selected
     } else {
-        Stroke::new(1.0_f32, BORDER_SUBTLE)
+        theme.bg_panel
     };
-    let text_color = if active || danger {
-        ACCENT_RED
+    let stroke = if active || accented {
+        Stroke::new(1.0_f32, theme.accent)
     } else {
-        TEXT_PRIMARY
+        Stroke::new(1.0_f32, theme.border_subtle)
+    };
+    let text_color = if active || accented {
+        theme.accent
+    } else {
+        theme.text_primary
     };
 
     ui.add(
@@ -673,24 +738,24 @@ fn render_toolbar_button(ui: &mut egui::Ui, label: &str, active: bool, danger: b
     .clicked()
 }
 
-fn render_log_row(ui: &mut egui::Ui, entry: &LogEntry, row_idx: usize) {
+fn render_log_row(ui: &mut egui::Ui, theme: &Theme, entry: &LogEntry, row_idx: usize) {
     let width = ui.available_width();
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(width, LOG_ROW_HEIGHT), egui::Sense::hover());
 
     let bg = if entry.level == LogLevel::Error {
-        BG_ERR_ROW
+        theme.bg_err_row
     } else if row_idx & 1 == 1 {
-        BG_PANEL
+        theme.bg_panel
     } else {
-        BG_DARK
+        theme.bg_dark
     };
     ui.painter().rect_filled(rect, egui::CornerRadius::ZERO, bg);
 
     let level_color = match entry.level {
-        LogLevel::Info => TEXT_MUTED,
-        LogLevel::Warn => ACCENT_AMBER,
-        LogLevel::Error => ACCENT_RED,
+        LogLevel::Info => theme.text_muted,
+        LogLevel::Warn => theme.status_warn,
+        LogLevel::Error => theme.status_error,
     };
 
     let y = rect.center().y;
@@ -701,7 +766,7 @@ fn render_log_row(ui: &mut egui::Ui, entry: &LogEntry, row_idx: usize) {
         egui::Align2::LEFT_CENTER,
         &entry.timestamp,
         egui::FontId::monospace(10.5),
-        TEXT_MUTED,
+        theme.text_muted,
     );
     painter.text(
         Pos2::new(rect.min.x + 98.0, y),
@@ -715,7 +780,7 @@ fn render_log_row(ui: &mut egui::Ui, entry: &LogEntry, row_idx: usize) {
         egui::Align2::LEFT_CENTER,
         format!("[{}]", entry.target),
         egui::FontId::monospace(10.5),
-        TEXT_MUTED,
+        theme.text_muted,
     );
 
     let msg_clip = egui::Rect::from_min_max(
@@ -727,7 +792,7 @@ fn render_log_row(ui: &mut egui::Ui, entry: &LogEntry, row_idx: usize) {
         egui::Align2::LEFT_CENTER,
         &entry.message,
         egui::FontId::monospace(11.0),
-        TEXT_PRIMARY,
+        theme.text_primary,
     );
 
     response.on_hover_text(format!(
@@ -741,14 +806,19 @@ fn render_log_row(ui: &mut egui::Ui, entry: &LogEntry, row_idx: usize) {
 
 fn render_row(
     ui: &mut egui::Ui,
+    theme: &Theme,
     title: &str,
     description: &str,
     is_selected: bool,
     title_color: Color32,
 ) -> egui::Response {
-    let row_fill = if is_selected { BG_SELECTED } else { BG_PANEL };
+    let row_fill = if is_selected {
+        theme.bg_selected
+    } else {
+        theme.bg_panel
+    };
     let row_stroke = if is_selected {
-        Stroke::new(1.0_f32, ACCENT_RED)
+        Stroke::new(1.0_f32, theme.accent)
     } else {
         Stroke::new(1.0_f32, Color32::TRANSPARENT)
     };
@@ -784,7 +854,7 @@ fn render_row(
                             RichText::new(description)
                                 .monospace()
                                 .size(11.5)
-                                .color(TEXT_MUTED),
+                                .color(theme.text_muted),
                         )
                         .truncate(),
                     );
@@ -800,12 +870,13 @@ impl eframe::App for ReplikaApp {
         while let Some(event) = self.system.poll_event() {
             match event {
                 SystemEvent::Shown => {
+                    self.refresh_theme(ctx);
                     self.mode = UiMode::Launcher {
                         focused_once: false,
                     };
                     self.restore_launcher_viewport(ctx);
                     self.query.clear();
-                    self.status_message = None;
+                    self.status_notice = None;
                     self.selected = 0;
                     self.needs_focus = true;
                     self.update_filter();
@@ -813,6 +884,7 @@ impl eframe::App for ReplikaApp {
                     ctx.request_repaint();
                 }
                 SystemEvent::OpenTrayMenu(phys_x, phys_y) => {
+                    self.refresh_theme(ctx);
                     let ppp = ctx.pixels_per_point();
                     let menu_pos = Pos2::new(
                         (phys_x / ppp - TRAY_MENU_SIZE.x).max(8.0),
@@ -869,9 +941,10 @@ impl eframe::App for ReplikaApp {
             return;
         }
 
+        let theme = self.theme;
         let frame = egui::Frame::new()
-            .fill(BG_DARK)
-            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+            .fill(theme.bg_dark)
+            .stroke(Stroke::new(1.0_f32, theme.border_subtle))
             .inner_margin(Margin::same(14));
 
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
@@ -880,14 +953,14 @@ impl eframe::App for ReplikaApp {
                     RichText::new("REPLIKA // CMD")
                         .monospace()
                         .size(11.0)
-                        .color(ACCENT_RED),
+                        .color(theme.accent),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
                         RichText::new(&self.count_label)
                             .monospace()
                             .size(11.0)
-                            .color(TEXT_MUTED),
+                            .color(theme.text_muted),
                     );
                 });
             });
@@ -908,14 +981,24 @@ impl eframe::App for ReplikaApp {
             }
 
             if input_response.changed() {
-                self.status_message = None;
+                self.status_notice = None;
                 self.update_filter();
             }
 
             ui.add_space(10.0);
 
-            if let Some(msg) = &self.status_message {
-                ui.label(RichText::new(msg).monospace().size(12.0).color(ACCENT_RED));
+            if let Some(notice) = &self.status_notice {
+                let color = if notice.is_error {
+                    theme.status_error
+                } else {
+                    theme.accent
+                };
+                ui.label(
+                    RichText::new(&notice.message)
+                        .monospace()
+                        .size(12.0)
+                        .color(color),
+                );
                 ui.add_space(6.0);
             }
 
@@ -934,7 +1017,7 @@ impl eframe::App for ReplikaApp {
                     ui.label(
                         RichText::new("NO MATCHING ENTRIES")
                             .monospace()
-                            .color(TEXT_MUTED),
+                            .color(theme.text_muted),
                     );
                     return;
                 }
@@ -949,15 +1032,23 @@ impl eframe::App for ReplikaApp {
                     {
                         render_row(
                             ui,
+                            &theme,
                             action.title(),
                             action.description(),
                             is_selected,
-                            ACCENT_RED,
+                            theme.accent,
                         )
                     } else {
                         let item_idx = self.filtered_indices[display_idx - offset];
                         let item = &self.items[item_idx];
-                        render_row(ui, &item.name, &item.description, is_selected, TEXT_PRIMARY)
+                        render_row(
+                            ui,
+                            &theme,
+                            &item.name,
+                            &item.description,
+                            is_selected,
+                            theme.text_primary,
+                        )
                     };
 
                     if response.clicked() {
@@ -978,15 +1069,15 @@ impl eframe::App for ReplikaApp {
     }
 }
 
-fn apply_base_style(ctx: &egui::Context) {
+fn apply_theme_style(ctx: &egui::Context, theme: &Theme) {
     ctx.style_mut(|style| {
         style.visuals = egui::Visuals::dark();
-        style.visuals.window_fill = BG_DARK;
-        style.visuals.panel_fill = BG_DARK;
-        style.visuals.extreme_bg_color = BG_PANEL;
-        style.visuals.selection.bg_fill = BG_SELECTED;
-        style.visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT_RED);
-        style.visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+        style.visuals.window_fill = theme.bg_dark;
+        style.visuals.panel_fill = theme.bg_dark;
+        style.visuals.extreme_bg_color = theme.bg_panel;
+        style.visuals.selection.bg_fill = theme.bg_selected;
+        style.visuals.selection.stroke = Stroke::new(1.0_f32, theme.accent);
+        style.visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, theme.text_primary);
         style.visuals.text_cursor.blink = false;
         style.animation_time = 0.0;
     });
