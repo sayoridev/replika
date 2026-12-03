@@ -20,23 +20,49 @@ const ROW_HEIGHT: f32 = 34.0;
 const TRAY_MENU_SIZE: Vec2 = Vec2::new(210.0, 96.0);
 
 enum UiMode {
-    Launcher,
+    Launcher { focused_once: bool },
     TrayMenu { focused_once: bool, selected: usize },
+}
+
+enum ActiveAction {
+    Command(QuickAction),
+    ReloadIndex,
+}
+
+impl ActiveAction {
+    fn title(&self) -> &str {
+        match self {
+            Self::Command(action) => action.title(),
+            Self::ReloadIndex => "RELOAD INDEX",
+        }
+    }
+
+    fn description(&self) -> &str {
+        match self {
+            Self::Command(action) => action.description(),
+            Self::ReloadIndex => "SYS // RESCAN START MENU [F5]",
+        }
+    }
+}
+
+fn is_reload_command(query: &str) -> bool {
+    query.trim().eq_ignore_ascii_case(":reload")
 }
 
 pub struct ReplikaApp {
     query: String,
     items: Vec<LauncherItem>,
     history: LaunchHistory,
-    quick_action: Option<QuickAction>,
+    quick_action: Option<ActiveAction>,
     filtered_indices: Vec<usize>,
+    count_label: String,
     selected: usize,
     scroll_to_selected: bool,
+    needs_focus: bool,
     status_message: Option<String>,
     system: SystemIntegration,
     mode: UiMode,
     launcher_size: Vec2,
-    launcher_pos: Option<Pos2>,
 }
 
 impl ReplikaApp {
@@ -45,6 +71,7 @@ impl ReplikaApp {
         let items = load_items();
         let history = LaunchHistory::load();
         let filtered_indices = rank_items(&items, "", &history);
+        let count_label = format!("{} / {}", filtered_indices.len(), items.len());
         let system = SystemIntegration::init(&cc.egui_ctx);
 
         Self {
@@ -53,24 +80,33 @@ impl ReplikaApp {
             history,
             quick_action: None,
             filtered_indices,
+            count_label,
             selected: 0,
             scroll_to_selected: false,
+            needs_focus: false,
             status_message: None,
             system,
-            mode: UiMode::Launcher,
-            launcher_size: Vec2::new(680.0, 420.0),
-            launcher_pos: None,
+            mode: UiMode::Launcher {
+                focused_once: false,
+            },
+            launcher_size: Vec2::new(640.0, 420.0),
         }
     }
 
+    #[inline]
     fn total_results(&self) -> usize {
         self.filtered_indices.len() + usize::from(self.quick_action.is_some())
     }
 
     fn update_filter(&mut self) {
-        self.quick_action = resolve_command(&self.query);
+        self.quick_action = if is_reload_command(&self.query) {
+            Some(ActiveAction::ReloadIndex)
+        } else {
+            resolve_command(&self.query).map(ActiveAction::Command)
+        };
         self.filtered_indices = rank_items(&self.items, &self.query, &self.history);
         let total = self.total_results();
+        self.count_label = format!("{} / {}", total, self.items.len());
         if total == 0 {
             self.selected = 0;
         } else if self.selected >= total {
@@ -79,21 +115,30 @@ impl ReplikaApp {
         self.scroll_to_selected = true;
     }
 
+    fn reload_index(&mut self, clear_query: bool) {
+        self.items = load_items();
+        if clear_query {
+            self.query.clear();
+            self.selected = 0;
+            self.needs_focus = true;
+        }
+        self.update_filter();
+        self.status_message = Some(format!("INDEX RELOADED // {} ENTRIES", self.items.len()));
+    }
+
     fn restore_launcher_viewport(&self, ctx: &egui::Context) {
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(self.launcher_size));
-        if let Some(pos) = self.launcher_pos {
-            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
-        }
     }
 
     fn handle_keyboard(&mut self, ctx: &egui::Context) {
         let len = self.total_results();
 
-        let (escape, enter, down, up, page_down, page_up, home, end) = ctx.input(|i| {
+        let (escape, f5, enter, down, up, page_down, page_up, home, end) = ctx.input(|i| {
             let ctrl = i.modifiers.ctrl;
             let empty_query = self.query.is_empty();
             (
                 i.key_pressed(Key::Escape),
+                i.key_pressed(Key::F5),
                 i.key_pressed(Key::Enter),
                 i.key_pressed(Key::ArrowDown),
                 i.key_pressed(Key::ArrowUp),
@@ -105,7 +150,12 @@ impl ReplikaApp {
         });
 
         if escape {
-            self.system.hide_window();
+            self.system.hide_window(ctx);
+            return;
+        }
+
+        if f5 {
+            self.reload_index(false);
             return;
         }
 
@@ -145,16 +195,19 @@ impl ReplikaApp {
     fn execute_selected(&mut self, ctx: &egui::Context) {
         if let Some(action) = self.quick_action.as_ref().filter(|_| self.selected == 0) {
             match action {
-                QuickAction::CopyText { value, .. } => {
+                ActiveAction::Command(QuickAction::CopyText { value, .. }) => {
                     ctx.copy_text(value.clone());
                     self.status_message = Some(format!("COPIED: {value}"));
                 }
-                QuickAction::OpenUrl { url, .. } => match open_url(url) {
-                    Ok(()) => self.system.hide_window(),
+                ActiveAction::Command(QuickAction::OpenUrl { url, .. }) => match open_url(url) {
+                    Ok(()) => self.system.hide_window(ctx),
                     Err(err) => {
                         self.status_message = Some(format!("Failed to open URL: {err}"));
                     }
                 },
+                ActiveAction::ReloadIndex => {
+                    self.reload_index(true);
+                }
             }
             return;
         }
@@ -169,7 +222,7 @@ impl ReplikaApp {
                 Ok(()) => {
                     self.history.record_launch(&item.name);
                     let _ = self.history.save();
-                    self.system.hide_window();
+                    self.system.hide_window(ctx);
                 }
                 Err(err) => {
                     self.status_message = Some(format!("Failed to launch {}: {err}", item.name));
@@ -190,6 +243,7 @@ impl ReplikaApp {
         });
 
         let mut close_menu = esc;
+        let mut blurred = false;
         let mut selected = 0;
 
         if let UiMode::TrayMenu {
@@ -201,6 +255,7 @@ impl ReplikaApp {
                 *focused_once = true;
             } else if *focused_once {
                 close_menu = true;
+                blurred = true;
             }
 
             if up || down {
@@ -211,7 +266,7 @@ impl ReplikaApp {
 
         let mut do_open = false;
         let mut do_quit = false;
-        let hotkey_label = self.system.hotkey_label.clone();
+        let hotkey_label = &self.system.hotkey_label;
 
         let open_selected = selected == 0;
         let quit_selected = selected == 1;
@@ -290,17 +345,32 @@ impl ReplikaApp {
         if do_quit {
             std::process::exit(0);
         } else if do_open {
-            self.mode = UiMode::Launcher;
+            self.mode = UiMode::Launcher {
+                focused_once: false,
+            };
             self.restore_launcher_viewport(ctx);
+            let ppp = ctx.pixels_per_point();
+            let phys_w = (self.launcher_size.x * ppp).round() as i32;
+            let phys_h = (self.launcher_size.y * ppp).round() as i32;
+            SystemIntegration::center_on_cursor_monitor(Some((phys_w, phys_h)));
             self.query.clear();
             self.status_message = None;
             self.selected = 0;
+            self.needs_focus = true;
             self.update_filter();
+            SystemIntegration::bring_to_front();
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.request_repaint();
         } else if close_menu {
-            self.mode = UiMode::Launcher;
+            self.mode = UiMode::Launcher {
+                focused_once: false,
+            };
             self.restore_launcher_viewport(ctx);
-            self.system.hide_window();
+            if blurred && !esc {
+                self.system.hide_window_on_blur(ctx);
+            } else {
+                self.system.hide_window(ctx);
+            }
         }
     }
 }
@@ -363,15 +433,20 @@ fn render_row(
 
 impl eframe::App for ReplikaApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        for event in self.system.poll_events() {
+        while let Some(event) = self.system.poll_event() {
             match event {
                 SystemEvent::Shown => {
-                    self.mode = UiMode::Launcher;
+                    self.mode = UiMode::Launcher {
+                        focused_once: false,
+                    };
                     self.restore_launcher_viewport(ctx);
                     self.query.clear();
                     self.status_message = None;
                     self.selected = 0;
+                    self.needs_focus = true;
                     self.update_filter();
+                    SystemIntegration::bring_to_front();
+                    ctx.request_repaint();
                 }
                 SystemEvent::OpenTrayMenu(phys_x, phys_y) => {
                     let ppp = ctx.pixels_per_point();
@@ -385,7 +460,9 @@ impl eframe::App for ReplikaApp {
                     };
                     ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(TRAY_MENU_SIZE));
                     ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(menu_pos));
+                    SystemIntegration::bring_to_front();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    ctx.request_repaint();
                 }
             }
         }
@@ -394,23 +471,34 @@ impl eframe::App for ReplikaApp {
             return;
         }
 
-        if matches!(self.mode, UiMode::Launcher) {
-            ctx.input(|i| {
-                if let Some(inner) = i.viewport().inner_rect {
-                    self.launcher_size = inner.size();
-                }
-                if let Some(outer) = i.viewport().outer_rect {
-                    self.launcher_pos = Some(outer.min);
-                }
-            });
-        }
-
         if matches!(self.mode, UiMode::TrayMenu { .. }) {
             self.render_tray_menu(ctx);
             return;
         }
 
+        let (window_focused, typed_text) = ctx.input(|i| {
+            if let Some(inner) = i.viewport().inner_rect {
+                self.launcher_size = inner.size();
+            }
+            (
+                i.focused,
+                i.events.iter().any(|e| matches!(e, egui::Event::Text(_))),
+            )
+        });
+
+        if let UiMode::Launcher { focused_once } = &mut self.mode {
+            if window_focused {
+                *focused_once = true;
+            } else if *focused_once {
+                self.system.hide_window_on_blur(ctx);
+                return;
+            }
+        }
+
         self.handle_keyboard(ctx);
+        if !self.system.is_visible() {
+            return;
+        }
 
         let frame = egui::Frame::new()
             .fill(BG_DARK)
@@ -427,7 +515,7 @@ impl eframe::App for ReplikaApp {
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
-                        RichText::new(format!("{} / {}", self.total_results(), self.items.len()))
+                        RichText::new(&self.count_label)
                             .monospace()
                             .size(11.0)
                             .color(TEXT_MUTED),
@@ -440,13 +528,14 @@ impl eframe::App for ReplikaApp {
             let input_response = ui.add_sized(
                 Vec2::new(ui.available_width(), 34.0),
                 egui::TextEdit::singleline(&mut self.query)
-                    .hint_text("Search apps, math (2+2), or web (g / gh / yt)...")
+                    .hint_text("Search apps, math (2+2), web (g/gh/yt), or :reload...")
                     .font(egui::TextStyle::Monospace)
                     .margin(Margin::symmetric(10, 8)),
             );
 
-            if !input_response.has_focus() {
+            if (self.needs_focus || typed_text) && window_focused {
                 input_response.request_focus();
+                self.needs_focus = false;
             }
 
             if input_response.changed() {
@@ -521,12 +610,29 @@ impl eframe::App for ReplikaApp {
 }
 
 fn apply_base_style(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.window_fill = BG_DARK;
-    visuals.panel_fill = BG_DARK;
-    visuals.extreme_bg_color = BG_PANEL;
-    visuals.selection.bg_fill = BG_SELECTED;
-    visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT_RED);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-    ctx.set_visuals(visuals);
+    ctx.style_mut(|style| {
+        style.visuals = egui::Visuals::dark();
+        style.visuals.window_fill = BG_DARK;
+        style.visuals.panel_fill = BG_DARK;
+        style.visuals.extreme_bg_color = BG_PANEL;
+        style.visuals.selection.bg_fill = BG_SELECTED;
+        style.visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT_RED);
+        style.visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+        style.visuals.text_cursor.blink = false;
+        style.animation_time = 0.0;
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_reload_command_case_insensitively() {
+        assert!(is_reload_command(":reload"));
+        assert!(is_reload_command("  :RELOAD  "));
+        assert!(!is_reload_command(":relo"));
+        assert!(!is_reload_command("reload"));
+        assert!(!is_reload_command(""));
+    }
 }

@@ -8,18 +8,19 @@
 - [x] **Phase 4 — Quick Commands**: Inline arithmetic calculator with clipboard copy and `g` / `gh` / `yt` / `ddg` browser search prefixes.
 - [x] **Phase 5 — Global Hotkey, Background Persistence & Custom Tray Menu**:
   - Global `Alt+Space` hotkey registration (with `Ctrl+Alt+Space` fallback).
-  - Background persistence via native Win32 `ShowWindow` (`SW_HIDE` / `SW_RESTORE` / `SW_SHOW` / `SetForegroundWindow`).
+  - Background persistence via native Win32 layered off-screen concealment (`WS_EX_TOOLWINDOW | WS_EX_LAYERED`, alpha `0`/`255`, working-set trimming).
   - System tray icon with left-click toggle and custom *SIGNALIS*-styled menu (`OPEN` and `TERMINATE // QUIT`).
 - [x] **Keyboard Navigation in Tray Menu**: `ArrowUp`/`ArrowDown`, `Enter`, and `Esc` supported inside the custom tray menu (`src/ui/mod.rs`).
-- [x] **Idle CPU & Repaint Audit**: Native `SW_HIDE` window concealment keeps the UI idle until triggered by hotkey or tray interaction.
+- [x] **Idle CPU & Repaint Audit**: Off-screen layered concealment with disabled cursor blink and animations keeps idle CPU at ~0.0% until triggered by hotkey or tray interaction.
 - [x] **Icon Embedding (`winres`), Release Build & Installer**: Embedded `packaging/replika.ico` via `build.rs` and `winres`, verified release build, and compiled `target/installer/REPLIKA-Setup-0.1.0.exe` via Inno Setup.
+- [x] **Native Launcher Ergonomics & Behavior**:
+  - **Open on the cursor's monitor**: Centers REPLIKA inside the work area (`rcWork`) of the monitor containing the mouse cursor via `GetCursorPos` + `MonitorFromPoint` + `GetMonitorInfoW`.
+  - **Auto-dismiss on outside click**: Automatically hides the launcher on focus loss using the `focused_once` pattern (with tray-click blur toggle guard).
+  - **On-demand index reload (`F5` & `:reload`)**: Rescans Start Menu entries via `load_items()` without restarting the process.
 
 ## TODO
 - [ ] **Log View**: Add a button on the tray icon for view logs from the application.
 - [ ] **Color scheme based on Windows settings**: Check the Windows accent color, and make the application follow that color.
-- [ ] **Open on the cursor's monitor**: Currently, the window always centers on the primary monitor. Using GetCursorPos + MonitorFromPoint + GetMonitorInfoW (already available in windows-sys) makes Replika appear on the exact screen where you are looking and working.
-- [ ] **Auto-dismiss on outside click**: If you open Replika and click on another window without pressing Esc, it currently stays open. Replicating the focused_once logic you already used in TrayMenu makes it close immediately when it loses focus.
-- [ ] **Quick :reload command (or F5)**: Since indexing is rightfully a one-time operation at startup to keep CPU usage at zero, being able to press F5 or type :reload to rerun load_items() avoids having to close and reopen the process after installing a new app.
 - [ ] **Pre-computing name_lower and description_lower in LauncherItem**: Eliminating .to_lowercase() allocations and temporary Vec<char> buffers while typing removes even those small random CPU spikes when typing fast.
 - [ ] **Avoiding path.is_dir() in indexer.rs**: Replacing it with entry.file_type().is_ok_and(|ft| ft.is_dir()) cuts filesystem calls in half during the initial Start Menu scan.
 - [ ] **Window Switcher (e.g., w  prefix or Tab)**: Rofi is famous for switching between open windows on the fly. With EnumWindows + GetWindowTextW + SetForegroundWindow (all lightweight Win32 APIs, zero external crates), you can list open windows only when typing w  and bring them to the foreground by pressing Enter.
