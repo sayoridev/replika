@@ -29,7 +29,6 @@
 - [ ] - [x] **Lightweight config file (`%APPDATA%\replika\config`)**: Zero-dependency `key = value` parser supporting custom global hotkeys, extra indexed folders (`extra_dir` / `extra_dirs` with `%ENV%` expansion), custom web search prefixes (`web.<prefix>`), and live reload via `F5` / `:reload` (plus `:config` to open the file).
 
 ## TODO
-## TODO
 
 - [ ] **Calculator & Quick-Action Polish**:
   - Support percentages (`200 + 15%`), hex/binary conversions (`0xff to dec`, `42 to hex`), and common unit conversions (`10 km to mi`, `72 f to c`).
