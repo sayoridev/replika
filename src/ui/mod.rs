@@ -1,12 +1,16 @@
+use eframe::egui::text::{CCursor, CCursorRange};
 use eframe::egui::{self, Color32, Key, Margin, Pos2, RichText, Stroke, Vec2};
 
-use crate::commands::{QuickAction, open_url, resolve_command};
+use crate::commands::{
+    QuickAction, SystemCommandKind, execute_system_command, open_url, resolve_command,
+    resolve_system_commands,
+};
 use crate::history::LaunchHistory;
 use crate::indexer::load_items;
 use crate::launcher::{LauncherItem, launch_item};
 use crate::loggers::{self, LogEntry, LogLevel};
 use crate::search::rank_items;
-use crate::system::{SystemEvent, SystemIntegration};
+use crate::system::{SystemEvent, SystemIntegration, WindowEntry};
 use crate::theme::Theme;
 
 const PAGE_STEP: usize = 5;
@@ -52,29 +56,69 @@ enum UiMode {
     },
 }
 
-enum ActiveAction {
-    Command(QuickAction),
-    ReloadIndex,
+fn parse_window_switcher_query(query: &str) -> Option<&str> {
+    let trimmed = query.trim_start();
+    trimmed
+        .strip_prefix("w ")
+        .or_else(|| trimmed.strip_prefix("W "))
+        .map(str::trim)
 }
 
-impl ActiveAction {
-    fn title(&self) -> &str {
-        match self {
-            Self::Command(action) => action.title(),
-            Self::ReloadIndex => "RELOAD INDEX",
-        }
-    }
-
-    fn description(&self) -> &str {
-        match self {
-            Self::Command(action) => action.description(),
-            Self::ReloadIndex => "SYS // RESCAN START MENU [F5]",
-        }
-    }
+fn is_system_command_query(query: &str) -> bool {
+    let trimmed = query.trim_start();
+    trimmed.starts_with(':') || trimmed.starts_with('!')
 }
 
-fn is_reload_command(query: &str) -> bool {
-    query.trim().eq_ignore_ascii_case(":reload")
+fn rank_windows(windows: &[WindowEntry], filter: &str) -> Vec<usize> {
+    if filter.is_empty() {
+        return (0..windows.len()).collect();
+    }
+
+    let needle = filter.to_lowercase();
+    let mut scored: Vec<(i32, usize)> = windows
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, win)| {
+            let title_score = if win.title_lower == needle {
+                Some(1000)
+            } else if win.title_lower.starts_with(&needle) {
+                Some(850 - (win.title_lower.len() as i32 - needle.len() as i32).min(150))
+            } else {
+                win.title_lower
+                    .find(&needle)
+                    .map(|pos| 650 - (pos as i32 * 2).min(120))
+            };
+
+            let proc_score = if win.process_lower == needle {
+                Some(750)
+            } else if win.process_lower.starts_with(&needle) {
+                Some(600)
+            } else if win.process_lower.contains(&needle) {
+                Some(450)
+            } else {
+                None
+            };
+
+            let best = match (title_score, proc_score) {
+                (Some(t), Some(p)) => Some(t.max(p) + 25),
+                (Some(t), None) => Some(t),
+                (None, Some(p)) => Some(p),
+                (None, None) => None,
+            };
+
+            best.map(|score| (score, idx))
+        })
+        .collect();
+
+    scored.sort_by(|(score_a, idx_a), (score_b, idx_b)| {
+        score_b.cmp(score_a).then_with(|| {
+            windows[*idx_a]
+                .title_lower
+                .cmp(&windows[*idx_b].title_lower)
+        })
+    });
+
+    scored.into_iter().map(|(_, idx)| idx).collect()
 }
 
 fn tray_menu_next_index(current: usize, delta: isize, count: usize) -> usize {
@@ -88,12 +132,16 @@ pub struct ReplikaApp {
     query: String,
     items: Vec<LauncherItem>,
     history: LaunchHistory,
-    quick_action: Option<ActiveAction>,
+    quick_actions: Vec<QuickAction>,
     filtered_indices: Vec<usize>,
+    open_windows: Vec<WindowEntry>,
+    filtered_window_indices: Vec<usize>,
+    window_mode_active: bool,
     count_label: String,
     selected: usize,
     scroll_to_selected: bool,
     needs_focus: bool,
+    move_cursor_to_end: bool,
     status_notice: Option<StatusNotice>,
     system: SystemIntegration,
     theme: Theme,
@@ -124,12 +172,16 @@ impl ReplikaApp {
             query: String::new(),
             items,
             history,
-            quick_action: None,
+            quick_actions: Vec::new(),
             filtered_indices,
+            open_windows: Vec::new(),
+            filtered_window_indices: Vec::new(),
+            window_mode_active: false,
             count_label,
             selected: 0,
             scroll_to_selected: false,
             needs_focus: false,
+            move_cursor_to_end: false,
             status_notice: None,
             system,
             theme,
@@ -145,7 +197,11 @@ impl ReplikaApp {
 
     #[inline]
     fn total_results(&self) -> usize {
-        self.filtered_indices.len() + usize::from(self.quick_action.is_some())
+        if self.window_mode_active {
+            self.filtered_window_indices.len()
+        } else {
+            self.quick_actions.len() + self.filtered_indices.len()
+        }
     }
 
     fn refresh_theme(&mut self, ctx: &egui::Context) {
@@ -170,11 +226,46 @@ impl ReplikaApp {
     }
 
     fn update_filter(&mut self) {
-        self.quick_action = if is_reload_command(&self.query) {
-            Some(ActiveAction::ReloadIndex)
-        } else {
-            resolve_command(&self.query).map(ActiveAction::Command)
-        };
+        if let Some(win_filter) = parse_window_switcher_query(&self.query) {
+            if !self.window_mode_active {
+                self.open_windows = SystemIntegration::enumerate_open_windows();
+                self.window_mode_active = true;
+            }
+            self.quick_actions.clear();
+            self.filtered_indices.clear();
+            self.filtered_window_indices = rank_windows(&self.open_windows, win_filter);
+            let total = self.filtered_window_indices.len();
+            self.count_label = format!("{} / {}", total, self.open_windows.len());
+            if total == 0 {
+                self.selected = 0;
+            } else if self.selected >= total {
+                self.selected = total - 1;
+            }
+            self.scroll_to_selected = true;
+            return;
+        }
+
+        if self.window_mode_active {
+            self.window_mode_active = false;
+            self.open_windows.clear();
+            self.filtered_window_indices.clear();
+        }
+
+        if is_system_command_query(&self.query) {
+            self.quick_actions = resolve_system_commands(&self.query);
+            self.filtered_indices.clear();
+            let total = self.quick_actions.len();
+            self.count_label = format!("{} CMD", total);
+            if total == 0 {
+                self.selected = 0;
+            } else if self.selected >= total {
+                self.selected = total - 1;
+            }
+            self.scroll_to_selected = true;
+            return;
+        }
+
+        self.quick_actions = resolve_command(&self.query).into_iter().collect();
         self.filtered_indices = rank_items(&self.items, &self.query, &self.history);
         let total = self.total_results();
         self.count_label = format!("{} / {}", total, self.items.len());
@@ -186,8 +277,36 @@ impl ReplikaApp {
         self.scroll_to_selected = true;
     }
 
+    fn toggle_window_switcher(&mut self) {
+        if let Some(rest) = parse_window_switcher_query(&self.query) {
+            self.query = rest.to_string();
+        } else {
+            let trimmed = self.query.trim();
+            self.query = if trimmed.is_empty() {
+                "w ".to_string()
+            } else {
+                format!("w {trimmed}")
+            };
+        }
+        self.selected = 0;
+        self.needs_focus = true;
+        self.move_cursor_to_end = true;
+        self.status_notice = None;
+        self.update_filter();
+    }
+
     fn reload_index(&mut self, ctx: &egui::Context, clear_query: bool) {
         self.refresh_theme(ctx);
+        if self.window_mode_active {
+            self.open_windows = SystemIntegration::enumerate_open_windows();
+            self.update_filter();
+            self.status_notice = Some(StatusNotice {
+                message: format!("WINDOWS REFRESHED // {} OPEN", self.open_windows.len()),
+                is_error: false,
+            });
+            return;
+        }
+
         self.items = load_items();
         loggers::info(
             "IDX",
@@ -248,26 +367,32 @@ impl ReplikaApp {
     }
 
     fn handle_keyboard(&mut self, ctx: &egui::Context) {
-        let len = self.total_results();
-
-        let (escape, f5, enter, down, up, page_down, page_up, home, end) = ctx.input(|i| {
-            let ctrl = i.modifiers.ctrl;
-            let empty_query = self.query.is_empty();
-            (
-                i.key_pressed(Key::Escape),
-                i.key_pressed(Key::F5),
-                i.key_pressed(Key::Enter),
-                i.key_pressed(Key::ArrowDown),
-                i.key_pressed(Key::ArrowUp),
-                i.key_pressed(Key::PageDown),
-                i.key_pressed(Key::PageUp),
-                i.key_pressed(Key::Home) && (ctrl || empty_query),
-                i.key_pressed(Key::End) && (ctrl || empty_query),
-            )
-        });
+        let (escape, tab, f5, enter, down, up, page_down, page_up, home, end) =
+            ctx.input_mut(|i| {
+                let ctrl = i.modifiers.ctrl;
+                let empty_query = self.query.is_empty();
+                let tab_pressed = i.consume_key(egui::Modifiers::NONE, Key::Tab);
+                (
+                    i.key_pressed(Key::Escape),
+                    tab_pressed,
+                    i.key_pressed(Key::F5),
+                    i.key_pressed(Key::Enter),
+                    i.key_pressed(Key::ArrowDown),
+                    i.key_pressed(Key::ArrowUp),
+                    i.key_pressed(Key::PageDown),
+                    i.key_pressed(Key::PageUp),
+                    i.key_pressed(Key::Home) && (ctrl || empty_query),
+                    i.key_pressed(Key::End) && (ctrl || empty_query),
+                )
+            });
 
         if escape {
             self.system.hide_window(ctx);
+            return;
+        }
+
+        if tab {
+            self.toggle_window_switcher();
             return;
         }
 
@@ -276,6 +401,7 @@ impl ReplikaApp {
             return;
         }
 
+        let len = self.total_results();
         if len == 0 {
             return;
         }
@@ -310,9 +436,25 @@ impl ReplikaApp {
     }
 
     fn execute_selected(&mut self, ctx: &egui::Context) {
-        if let Some(action) = self.quick_action.as_ref().filter(|_| self.selected == 0) {
+        if self.window_mode_active {
+            if let Some(&win_idx) = self.filtered_window_indices.get(self.selected) {
+                let win = self.open_windows[win_idx].clone();
+                self.system.hide_window(ctx);
+                if SystemIntegration::activate_window(win.hwnd) {
+                    loggers::info("WIN", format!("Switched to window '{}'", win.title));
+                } else {
+                    loggers::warn(
+                        "WIN",
+                        format!("Window no longer available: '{}'", win.title),
+                    );
+                }
+            }
+            return;
+        }
+
+        if let Some(action) = self.quick_actions.get(self.selected).cloned() {
             match action {
-                ActiveAction::Command(QuickAction::CopyText { value, .. }) => {
+                QuickAction::CopyText { value, .. } => {
                     ctx.copy_text(value.clone());
                     loggers::info("CMD", format!("Copied value to clipboard: {value}"));
                     self.status_notice = Some(StatusNotice {
@@ -320,7 +462,7 @@ impl ReplikaApp {
                         is_error: false,
                     });
                 }
-                ActiveAction::Command(QuickAction::OpenUrl { url, .. }) => match open_url(url) {
+                QuickAction::OpenUrl { url, .. } => match open_url(&url) {
                     Ok(()) => {
                         loggers::info("CMD", format!("Opened URL: {url}"));
                         self.system.hide_window(ctx);
@@ -333,14 +475,23 @@ impl ReplikaApp {
                         });
                     }
                 },
-                ActiveAction::ReloadIndex => {
-                    self.reload_index(ctx, true);
+                QuickAction::SystemCommand { title, kind, .. } => {
+                    if kind == SystemCommandKind::ReloadIndex {
+                        self.reload_index(ctx, true);
+                        return;
+                    }
+
+                    loggers::info("SYS", format!("Executing system command: {title}"));
+                    self.system.hide_window(ctx);
+                    if let Err(err) = execute_system_command(kind) {
+                        loggers::error("SYS", format!("System command failed ({title}): {err}"));
+                    }
                 }
             }
             return;
         }
 
-        let offset = usize::from(self.quick_action.is_some());
+        let offset = self.quick_actions.len();
         if let Some(&item_idx) = self
             .filtered_indices
             .get(self.selected.saturating_sub(offset))
@@ -942,6 +1093,14 @@ impl eframe::App for ReplikaApp {
         }
 
         let theme = self.theme;
+        let header_label = if self.window_mode_active {
+            "REPLIKA // WIN"
+        } else if is_system_command_query(&self.query) {
+            "REPLIKA // SYS"
+        } else {
+            "REPLIKA // CMD"
+        };
+
         let frame = egui::Frame::new()
             .fill(theme.bg_dark)
             .stroke(Stroke::new(1.0_f32, theme.border_subtle))
@@ -950,7 +1109,7 @@ impl eframe::App for ReplikaApp {
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("REPLIKA // CMD")
+                    RichText::new(header_label)
                         .monospace()
                         .size(11.0)
                         .color(theme.accent),
@@ -970,7 +1129,7 @@ impl eframe::App for ReplikaApp {
             let input_response = ui.add_sized(
                 Vec2::new(ui.available_width(), 34.0),
                 egui::TextEdit::singleline(&mut self.query)
-                    .hint_text("Search apps, math (2+2), web (g/gh/yt), or :reload...")
+                    .hint_text("Apps, 'w ' / Tab (windows), :lock / :sleep, math, g/gh/yt...")
                     .font(egui::TextStyle::Monospace)
                     .margin(Margin::symmetric(10, 8)),
             );
@@ -978,6 +1137,17 @@ impl eframe::App for ReplikaApp {
             if (self.needs_focus || typed_text) && window_focused {
                 input_response.request_focus();
                 self.needs_focus = false;
+            }
+
+            if self.move_cursor_to_end {
+                let char_len = self.query.chars().count();
+                if let Some(mut state) = egui::TextEdit::load_state(ctx, input_response.id) {
+                    state
+                        .cursor
+                        .set_char_range(Some(CCursorRange::one(CCursor::new(char_len))));
+                    state.store(ctx, input_response.id);
+                }
+                self.move_cursor_to_end = false;
             }
 
             if input_response.changed() {
@@ -1014,22 +1184,43 @@ impl eframe::App for ReplikaApp {
             scroll_area.show_rows(ui, ROW_HEIGHT, total_rows, |ui, row_range| {
                 if total_rows == 0 {
                     ui.add_space(12.0);
-                    ui.label(
-                        RichText::new("NO MATCHING ENTRIES")
-                            .monospace()
-                            .color(theme.text_muted),
-                    );
+                    let empty_msg = if self.window_mode_active {
+                        "NO MATCHING OPEN WINDOWS"
+                    } else {
+                        "NO MATCHING ENTRIES"
+                    };
+                    ui.label(RichText::new(empty_msg).monospace().color(theme.text_muted));
                     return;
                 }
 
-                let offset = usize::from(self.quick_action.is_some());
+                if self.window_mode_active {
+                    for display_idx in row_range {
+                        let is_selected = display_idx == self.selected;
+                        let win_idx = self.filtered_window_indices[display_idx];
+                        let win = &self.open_windows[win_idx];
+                        let response = render_row(
+                            ui,
+                            &theme,
+                            &win.title,
+                            &win.description,
+                            is_selected,
+                            theme.text_primary,
+                        );
+                        if response.clicked() {
+                            self.selected = display_idx;
+                            clicked_idx = Some(display_idx);
+                        }
+                        ui.add_space(4.0);
+                    }
+                    return;
+                }
+
+                let offset = self.quick_actions.len();
 
                 for display_idx in row_range {
                     let is_selected = display_idx == self.selected;
 
-                    let response = if let Some(action) =
-                        self.quick_action.as_ref().filter(|_| display_idx == 0)
-                    {
+                    let response = if let Some(action) = self.quick_actions.get(display_idx) {
                         render_row(
                             ui,
                             &theme,
@@ -1088,12 +1279,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn matches_reload_command_case_insensitively() {
-        assert!(is_reload_command(":reload"));
-        assert!(is_reload_command("  :RELOAD  "));
-        assert!(!is_reload_command(":relo"));
-        assert!(!is_reload_command("reload"));
-        assert!(!is_reload_command(""));
+    fn parses_window_switcher_prefix() {
+        assert_eq!(parse_window_switcher_query("w "), Some(""));
+        assert_eq!(parse_window_switcher_query("W code"), Some("code"));
+        assert_eq!(parse_window_switcher_query("word"), None);
+        assert_eq!(parse_window_switcher_query(""), None);
+    }
+
+    #[test]
+    fn ranks_windows_by_title_and_process() {
+        let windows = vec![
+            WindowEntry {
+                hwnd: 1,
+                title: "mod.rs - REPLIKA - Visual Studio Code".to_string(),
+                title_lower: "mod.rs - replika - visual studio code".to_string(),
+                description: "WIN · Code".to_string(),
+                process_lower: "code".to_string(),
+            },
+            WindowEntry {
+                hwnd: 2,
+                title: "Cargo.toml".to_string(),
+                title_lower: "cargo.toml".to_string(),
+                description: "WIN · notepad".to_string(),
+                process_lower: "notepad".to_string(),
+            },
+        ];
+
+        assert_eq!(rank_windows(&windows, "code"), vec![0]);
+        assert_eq!(rank_windows(&windows, "cargo"), vec![1]);
     }
 
     #[test]

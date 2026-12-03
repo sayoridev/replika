@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, OnceLock};
@@ -7,17 +8,21 @@ use eframe::egui;
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+use windows_sys::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
 };
 use windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx;
-use windows_sys::Win32::System::Threading::GetCurrentProcess;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GWL_EXSTYLE, GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
-    HWND_BOTTOM, HWND_TOPMOST, LWA_ALPHA, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW,
-    SetWindowPos, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    EnumWindows, FindWindowW, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetCursorPos, GetSystemMetrics,
+    GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, HWND_BOTTOM, HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible,
+    LWA_ALPHA, SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
 };
 
 use crate::loggers;
@@ -37,6 +42,15 @@ static LAST_BLUR_HIDE_MS: AtomicU64 = AtomicU64::new(u64::MAX);
 pub enum SystemEvent {
     Shown,
     OpenTrayMenu(f32, f32),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowEntry {
+    pub hwnd: isize,
+    pub title: String,
+    pub title_lower: String,
+    pub description: String,
+    pub process_lower: String,
 }
 
 pub struct SystemIntegration {
@@ -122,6 +136,157 @@ impl SystemIntegration {
             }
         }
     }
+
+    pub fn enumerate_open_windows() -> Vec<WindowEntry> {
+        struct EnumCtx {
+            self_hwnd: HWND,
+            windows: Vec<WindowEntry>,
+        }
+
+        unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            if hwnd.is_null() || lparam == 0 {
+                return 1;
+            }
+
+            let ctx = unsafe { &mut *(lparam as *mut EnumCtx) };
+            if hwnd == ctx.self_hwnd {
+                return 1;
+            }
+
+            if unsafe { IsWindowVisible(hwnd) } == 0 {
+                return 1;
+            }
+
+            let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+            let is_app_window = (ex_style & WS_EX_APPWINDOW) != 0;
+            if (ex_style & WS_EX_TOOLWINDOW) != 0 && !is_app_window {
+                return 1;
+            }
+
+            let owner = unsafe { GetWindow(hwnd, GW_OWNER) };
+            if !owner.is_null() && !is_app_window {
+                return 1;
+            }
+
+            let text_len = unsafe { GetWindowTextLengthW(hwnd) };
+            if text_len <= 0 {
+                return 1;
+            }
+
+            let mut title_buf = vec![0u16; (text_len as usize) + 2];
+            let copied =
+                unsafe { GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32) };
+            if copied <= 0 {
+                return 1;
+            }
+
+            let title = String::from_utf16_lossy(&title_buf[..copied as usize])
+                .trim()
+                .to_string();
+            if title.is_empty() || title == "REPLIKA" || title == "Program Manager" {
+                return 1;
+            }
+
+            let mut class_buf = [0u16; 128];
+            let class_len =
+                unsafe { GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32) };
+            if class_len > 0 {
+                let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
+                if is_ignored_window_class(&class_name) {
+                    return 1;
+                }
+            }
+
+            let process_name = window_process_name(hwnd).unwrap_or_else(|| "Window".to_string());
+            let is_minimized = unsafe { IsIconic(hwnd) } != 0;
+            let description = if is_minimized {
+                format!("WIN · {process_name} (minimized)")
+            } else {
+                format!("WIN · {process_name}")
+            };
+
+            ctx.windows.push(WindowEntry {
+                hwnd: hwnd as isize,
+                title_lower: title.to_lowercase(),
+                title,
+                description,
+                process_lower: process_name.to_lowercase(),
+            });
+
+            1
+        }
+
+        let mut ctx = EnumCtx {
+            self_hwnd: find_replika_hwnd(),
+            windows: Vec::new(),
+        };
+
+        unsafe {
+            EnumWindows(Some(enum_proc), std::ptr::from_mut(&mut ctx) as LPARAM);
+        }
+
+        ctx.windows
+    }
+
+    pub fn activate_window(hwnd_raw: isize) -> bool {
+        if hwnd_raw == 0 {
+            return false;
+        }
+        let hwnd = hwnd_raw as HWND;
+        unsafe {
+            if IsWindow(hwnd) == 0 {
+                return false;
+            }
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+            SetForegroundWindow(hwnd) != 0
+        }
+    }
+}
+
+fn is_ignored_window_class(class_name: &str) -> bool {
+    matches!(
+        class_name,
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "Windows.UI.Core.CoreWindow"
+            | "TopLevelWindowForOverflowXamlIsland"
+    )
+}
+
+fn window_process_name(hwnd: HWND) -> Option<String> {
+    let mut pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut pid);
+    }
+    if pid == 0 {
+        return None;
+    }
+
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+
+    let mut path_buf = [0u16; 512];
+    let mut len = path_buf.len() as u32;
+    let ok = unsafe { QueryFullProcessImageNameW(handle, 0, path_buf.as_mut_ptr(), &mut len) } != 0;
+    unsafe {
+        CloseHandle(handle);
+    }
+
+    if !ok || len == 0 {
+        return None;
+    }
+
+    let full_path = String::from_utf16_lossy(&path_buf[..len as usize]);
+    Path::new(&full_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(ToString::to_string)
 }
 
 fn uptime_ms() -> u64 {
@@ -443,5 +608,12 @@ mod tests {
             bottom: 400,
         };
         assert_eq!(center_in_rect(work, 640, 420), (1920, 40));
+    }
+
+    #[test]
+    fn filters_shell_window_classes() {
+        assert!(is_ignored_window_class("Progman"));
+        assert!(is_ignored_window_class("Shell_TrayWnd"));
+        assert!(!is_ignored_window_class("CASCADIA_HOSTING_WINDOW_CLASS"));
     }
 }

@@ -18,13 +18,13 @@
   - **Auto-dismiss on outside click**: Automatically hides the launcher on focus loss using the `focused_once` pattern (with tray-click blur toggle guard).
   - **On-demand index reload (`F5` & `:reload`)**: Rescans Start Menu entries via `load_items()` without restarting the process.
 - [x] **Log View**: Add a button on the tray icon for view logs from the application.
+- [x] **Color scheme based on Windows settings**: Check the Windows accent color, and make the application follow that color.
+- [x] **Pre-computing name_lower and description_lower in LauncherItem**: Eliminating .to_lowercase() allocations and temporary Vec<char> buffers while typing removes even those small random CPU spikes when typing fast.
+- [x] **Avoiding path.is_dir() in indexer.rs**: Replacing it with entry.file_type().is_ok_and(|ft| ft.is_dir()) cuts filesystem calls in half during the initial Start Menu scan.
+- [x] **Window Switcher (`w ` prefix or `Tab`)**: Enumerates visible top-level windows on demand via `EnumWindows` + `GetWindowTextW`, filters by window title or process name, restores minimized windows (`SW_RESTORE`), and activates with `SetForegroundWindow`.
+- [x] **System Commands / Power Menu (`:` or `!` prefix)**: Integrates `:lock` (`LockWorkStation`), `:sleep` (`SetSuspendState`), `:restart`, `:shutdown`, `:settings` (`ms-settings:`), and `:reload` into `QuickAction`.
 
 ## TODO
-- [ ] **Color scheme based on Windows settings**: Check the Windows accent color, and make the application follow that color.
-- [ ] **Pre-computing name_lower and description_lower in LauncherItem**: Eliminating .to_lowercase() allocations and temporary Vec<char> buffers while typing removes even those small random CPU spikes when typing fast.
-- [ ] **Avoiding path.is_dir() in indexer.rs**: Replacing it with entry.file_type().is_ok_and(|ft| ft.is_dir()) cuts filesystem calls in half during the initial Start Menu scan.
-- [ ] **Window Switcher (e.g., w  prefix or Tab)**: Rofi is famous for switching between open windows on the fly. With EnumWindows + GetWindowTextW + SetForegroundWindow (all lightweight Win32 APIs, zero external crates), you can list open windows only when typing w  and bring them to the foreground by pressing Enter.
-- [ ] **System Commands / Power Menu (e.g., : or ! prefix)**: Quick entries like :lock (LockWorkStation), :sleep (SetSuspendState), :restart, :shutdown, or :settings (opens ms-settings:). These integrate directly into your existing QuickAction system.
 - [ ] **Run as Administrator (Ctrl+Enter)**: Allowing the selected item to launch with elevated privileges (via ShellExecuteW with the "runas" verb) is one of the most convenient features on Windows for terminals and dev tools.
 - [ ] **Lightweight config file (config.toml or simple key=value)**: Without pulling in serde (which increases compile times and bloats the binary), you can read a minimal plain-text file in %APPDATA%\replika\config to customize the global hotkey, extra folders to index, or custom web prefixes (g, gh, yt, etc.).
 - [ ] **Autostart with Windows**: An option in the tray menu (AUTOSTART [ON/OFF]) that creates or removes the registry key under HKCU\Software\Microsoft\Windows\CurrentVersion\Run.
