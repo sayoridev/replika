@@ -17,9 +17,9 @@
   - **Open on the cursor's monitor**: Centers REPLIKA inside the work area (`rcWork`) of the monitor containing the mouse cursor via `GetCursorPos` + `MonitorFromPoint` + `GetMonitorInfoW`.
   - **Auto-dismiss on outside click**: Automatically hides the launcher on focus loss using the `focused_once` pattern (with tray-click blur toggle guard).
   - **On-demand index reload (`F5` & `:reload`)**: Rescans Start Menu entries via `load_items()` without restarting the process.
+- [x] **Log View**: Add a button on the tray icon for view logs from the application.
 
 ## TODO
-- [ ] **Log View**: Add a button on the tray icon for view logs from the application.
 - [ ] **Color scheme based on Windows settings**: Check the Windows accent color, and make the application follow that color.
 - [ ] **Pre-computing name_lower and description_lower in LauncherItem**: Eliminating .to_lowercase() allocations and temporary Vec<char> buffers while typing removes even those small random CPU spikes when typing fast.
 - [ ] **Avoiding path.is_dir() in indexer.rs**: Replacing it with entry.file_type().is_ok_and(|ft| ft.is_dir()) cuts filesystem calls in half during the initial Start Menu scan.

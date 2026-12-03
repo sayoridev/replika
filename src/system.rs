@@ -20,6 +20,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
 };
 
+use crate::loggers;
+
 const HIDDEN_COORD: i32 = -32000;
 const DEFAULT_WIN_W: i32 = 640;
 const DEFAULT_WIN_H: i32 = 420;
@@ -56,6 +58,7 @@ impl SystemIntegration {
         let tray_icon = setup_tray(ctx.clone(), Arc::clone(&visible), tx);
 
         set_native_visibility(false);
+        loggers::info("SYS", "Window initialized hidden in system tray");
 
         Self {
             _hotkey_manager: hotkey_manager,
@@ -286,6 +289,7 @@ fn setup_hotkey(
     tx: mpsc::Sender<SystemEvent>,
 ) -> (Option<GlobalHotKeyManager>, String) {
     let Ok(manager) = GlobalHotKeyManager::new() else {
+        loggers::warn("SYS", "Failed to create GlobalHotKeyManager");
         return (None, "NONE".to_string());
     };
 
@@ -293,10 +297,16 @@ fn setup_hotkey(
     let fallback = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::Space);
 
     let (hotkey, label) = if manager.register(primary).is_ok() {
+        loggers::info("SYS", "Registered global hotkey: Alt+Space");
         (primary, "Alt+Space".to_string())
     } else if manager.register(fallback).is_ok() {
+        loggers::warn(
+            "SYS",
+            "Alt+Space unavailable; registered fallback hotkey: Ctrl+Alt+Space",
+        );
         (fallback, "Ctrl+Alt+Space".to_string())
     } else {
+        loggers::warn("SYS", "Failed to register any global hotkey");
         return (None, "NONE".to_string());
     };
 
@@ -347,11 +357,20 @@ fn setup_tray(
     }));
 
     let icon = build_tray_icon()?;
-    TrayIconBuilder::new()
+    match TrayIconBuilder::new()
         .with_tooltip("REPLIKA // Left-click: Toggle | Right-click: Menu")
         .with_icon(icon)
         .build()
-        .ok()
+    {
+        Ok(tray) => {
+            loggers::info("SYS", "System tray icon initialized");
+            Some(tray)
+        }
+        Err(err) => {
+            loggers::warn("SYS", format!("System tray initialization failed: {err}"));
+            None
+        }
+    }
 }
 
 fn build_tray_icon() -> Option<Icon> {

@@ -4,24 +4,56 @@ use crate::commands::{QuickAction, open_url, resolve_command};
 use crate::history::LaunchHistory;
 use crate::indexer::load_items;
 use crate::launcher::{LauncherItem, launch_item};
+use crate::loggers::{self, LogEntry, LogLevel};
 use crate::search::rank_items;
 use crate::system::{SystemEvent, SystemIntegration};
 
 const BG_DARK: Color32 = Color32::from_rgb(12, 13, 15);
 const BG_PANEL: Color32 = Color32::from_rgb(20, 22, 26);
 const BG_SELECTED: Color32 = Color32::from_rgb(42, 18, 20);
+const BG_ERR_ROW: Color32 = Color32::from_rgb(40, 16, 18);
 const ACCENT_RED: Color32 = Color32::from_rgb(214, 58, 52);
+const ACCENT_AMBER: Color32 = Color32::from_rgb(224, 172, 64);
 const BORDER_SUBTLE: Color32 = Color32::from_rgb(48, 52, 60);
 const TEXT_PRIMARY: Color32 = Color32::from_rgb(228, 230, 235);
 const TEXT_MUTED: Color32 = Color32::from_rgb(132, 138, 148);
 
 const PAGE_STEP: usize = 5;
 const ROW_HEIGHT: f32 = 34.0;
-const TRAY_MENU_SIZE: Vec2 = Vec2::new(210.0, 96.0);
+const LOG_ROW_HEIGHT: f32 = 20.0;
+const TRAY_MENU_SIZE: Vec2 = Vec2::new(210.0, 128.0);
+const TRAY_MENU_ITEM_COUNT: usize = 3;
+const LOG_VIEW_SIZE: Vec2 = Vec2::new(680.0, 440.0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LogFilter {
+    All,
+    WarnError,
+    ErrorOnly,
+}
+
+impl LogFilter {
+    fn matches(self, level: LogLevel) -> bool {
+        match self {
+            Self::All => true,
+            Self::WarnError => matches!(level, LogLevel::Warn | LogLevel::Error),
+            Self::ErrorOnly => matches!(level, LogLevel::Error),
+        }
+    }
+}
 
 enum UiMode {
-    Launcher { focused_once: bool },
-    TrayMenu { focused_once: bool, selected: usize },
+    Launcher {
+        focused_once: bool,
+    },
+    TrayMenu {
+        focused_once: bool,
+        selected: usize,
+    },
+    LogView {
+        filter: LogFilter,
+        auto_scroll: bool,
+    },
 }
 
 enum ActiveAction {
@@ -49,6 +81,13 @@ fn is_reload_command(query: &str) -> bool {
     query.trim().eq_ignore_ascii_case(":reload")
 }
 
+fn tray_menu_next_index(current: usize, delta: isize, count: usize) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    ((current as isize + delta).rem_euclid(count as isize)) as usize
+}
+
 pub struct ReplikaApp {
     query: String,
     items: Vec<LauncherItem>,
@@ -63,16 +102,24 @@ pub struct ReplikaApp {
     system: SystemIntegration,
     mode: UiMode,
     launcher_size: Vec2,
+    log_revision: u64,
+    cached_logs: Vec<LogEntry>,
+    log_status_message: Option<String>,
 }
 
 impl ReplikaApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         apply_base_style(&cc.egui_ctx);
         let items = load_items();
+        loggers::info(
+            "IDX",
+            format!("Initial index loaded: {} entries", items.len()),
+        );
         let history = LaunchHistory::load();
         let filtered_indices = rank_items(&items, "", &history);
         let count_label = format!("{} / {}", filtered_indices.len(), items.len());
         let system = SystemIntegration::init(&cc.egui_ctx);
+        let (log_revision, cached_logs) = loggers::snapshot();
 
         Self {
             query: String::new(),
@@ -90,12 +137,23 @@ impl ReplikaApp {
                 focused_once: false,
             },
             launcher_size: Vec2::new(640.0, 420.0),
+            log_revision,
+            cached_logs,
+            log_status_message: None,
         }
     }
 
     #[inline]
     fn total_results(&self) -> usize {
         self.filtered_indices.len() + usize::from(self.quick_action.is_some())
+    }
+
+    fn sync_logs(&mut self) {
+        if loggers::revision() != self.log_revision {
+            let (rev, entries) = loggers::snapshot();
+            self.log_revision = rev;
+            self.cached_logs = entries;
+        }
     }
 
     fn update_filter(&mut self) {
@@ -117,6 +175,10 @@ impl ReplikaApp {
 
     fn reload_index(&mut self, clear_query: bool) {
         self.items = load_items();
+        loggers::info(
+            "IDX",
+            format!("Index reloaded: {} entries", self.items.len()),
+        );
         if clear_query {
             self.query.clear();
             self.selected = 0;
@@ -128,6 +190,42 @@ impl ReplikaApp {
 
     fn restore_launcher_viewport(&self, ctx: &egui::Context) {
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(self.launcher_size));
+    }
+
+    fn open_launcher_from_overlay(&mut self, ctx: &egui::Context) {
+        self.mode = UiMode::Launcher {
+            focused_once: false,
+        };
+        self.restore_launcher_viewport(ctx);
+        let ppp = ctx.pixels_per_point();
+        let phys_w = (self.launcher_size.x * ppp).round() as i32;
+        let phys_h = (self.launcher_size.y * ppp).round() as i32;
+        SystemIntegration::center_on_cursor_monitor(Some((phys_w, phys_h)));
+        self.query.clear();
+        self.status_message = None;
+        self.selected = 0;
+        self.needs_focus = true;
+        self.update_filter();
+        SystemIntegration::bring_to_front();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+
+    fn open_log_view(&mut self, ctx: &egui::Context) {
+        self.sync_logs();
+        self.log_status_message = None;
+        self.mode = UiMode::LogView {
+            filter: LogFilter::All,
+            auto_scroll: true,
+        };
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(LOG_VIEW_SIZE));
+        let ppp = ctx.pixels_per_point();
+        let phys_w = (LOG_VIEW_SIZE.x * ppp).round() as i32;
+        let phys_h = (LOG_VIEW_SIZE.y * ppp).round() as i32;
+        SystemIntegration::center_on_cursor_monitor(Some((phys_w, phys_h)));
+        SystemIntegration::bring_to_front();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
     }
 
     fn handle_keyboard(&mut self, ctx: &egui::Context) {
@@ -197,11 +295,16 @@ impl ReplikaApp {
             match action {
                 ActiveAction::Command(QuickAction::CopyText { value, .. }) => {
                     ctx.copy_text(value.clone());
+                    loggers::info("CMD", format!("Copied value to clipboard: {value}"));
                     self.status_message = Some(format!("COPIED: {value}"));
                 }
                 ActiveAction::Command(QuickAction::OpenUrl { url, .. }) => match open_url(url) {
-                    Ok(()) => self.system.hide_window(ctx),
+                    Ok(()) => {
+                        loggers::info("CMD", format!("Opened URL: {url}"));
+                        self.system.hide_window(ctx);
+                    }
                     Err(err) => {
+                        loggers::error("CMD", format!("Failed to open URL '{url}': {err}"));
                         self.status_message = Some(format!("Failed to open URL: {err}"));
                     }
                 },
@@ -220,11 +323,15 @@ impl ReplikaApp {
             let item = &self.items[item_idx];
             match launch_item(item) {
                 Ok(()) => {
+                    loggers::info("LCH", format!("Launched '{}'", item.name));
                     self.history.record_launch(&item.name);
-                    let _ = self.history.save();
+                    if let Err(err) = self.history.save() {
+                        loggers::warn("HIS", format!("Failed to save launch history: {err}"));
+                    }
                     self.system.hide_window(ctx);
                 }
                 Err(err) => {
+                    loggers::error("LCH", format!("Failed to launch '{}': {err}", item.name));
                     self.status_message = Some(format!("Failed to launch {}: {err}", item.name));
                 }
             }
@@ -258,18 +365,16 @@ impl ReplikaApp {
                 blurred = true;
             }
 
-            if up || down {
-                *sel = 1 - *sel;
+            if up {
+                *sel = tray_menu_next_index(*sel, -1, TRAY_MENU_ITEM_COUNT);
+            } else if down {
+                *sel = tray_menu_next_index(*sel, 1, TRAY_MENU_ITEM_COUNT);
             }
             selected = *sel;
         }
 
-        let mut do_open = false;
-        let mut do_quit = false;
-        let hotkey_label = &self.system.hotkey_label;
-
-        let open_selected = selected == 0;
-        let quit_selected = selected == 1;
+        let mut chosen: Option<usize> = None;
+        let open_label = format!("OPEN [{}]", self.system.hotkey_label);
 
         let frame = egui::Frame::new()
             .fill(BG_DARK)
@@ -285,94 +390,353 @@ impl ReplikaApp {
             );
             ui.add_space(6.0);
 
-            let open_fill = if open_selected { BG_SELECTED } else { BG_PANEL };
-            let open_stroke = if open_selected {
-                Stroke::new(1.0_f32, ACCENT_RED)
-            } else {
-                Stroke::new(1.0_f32, BORDER_SUBTLE)
-            };
-            let open_prefix = if open_selected { "> " } else { "  " };
-
-            let open_btn = ui.add_sized(
-                Vec2::new(ui.available_width(), 26.0),
-                egui::Button::new(
-                    RichText::new(format!("{open_prefix}OPEN [{hotkey_label}]"))
-                        .monospace()
-                        .size(11.5)
-                        .color(TEXT_PRIMARY),
-                )
-                .fill(open_fill)
-                .stroke(open_stroke),
-            );
-            if open_btn.clicked() {
-                do_open = true;
+            if render_tray_button(ui, &open_label, selected == 0, TEXT_PRIMARY) {
+                chosen = Some(0);
             }
-
             ui.add_space(4.0);
-
-            let quit_fill = if quit_selected { BG_SELECTED } else { BG_PANEL };
-            let quit_stroke = if quit_selected {
-                Stroke::new(1.0_f32, ACCENT_RED)
-            } else {
-                Stroke::new(1.0_f32, BORDER_SUBTLE)
-            };
-            let quit_prefix = if quit_selected { "> " } else { "  " };
-
-            let quit_btn = ui.add_sized(
-                Vec2::new(ui.available_width(), 26.0),
-                egui::Button::new(
-                    RichText::new(format!("{quit_prefix}TERMINATE // QUIT"))
-                        .monospace()
-                        .size(11.5)
-                        .color(ACCENT_RED),
-                )
-                .fill(quit_fill)
-                .stroke(quit_stroke),
-            );
-            if quit_btn.clicked() {
-                do_quit = true;
+            if render_tray_button(ui, "VIEW LOGS", selected == 1, TEXT_PRIMARY) {
+                chosen = Some(1);
+            }
+            ui.add_space(4.0);
+            if render_tray_button(ui, "TERMINATE // QUIT", selected == 2, ACCENT_RED) {
+                chosen = Some(2);
             }
         });
 
-        if enter && !close_menu {
-            if selected == 0 {
-                do_open = true;
-            } else {
-                do_quit = true;
-            }
+        if enter && !close_menu && chosen.is_none() {
+            chosen = Some(selected);
         }
 
-        if do_quit {
-            std::process::exit(0);
-        } else if do_open {
-            self.mode = UiMode::Launcher {
-                focused_once: false,
-            };
-            self.restore_launcher_viewport(ctx);
-            let ppp = ctx.pixels_per_point();
-            let phys_w = (self.launcher_size.x * ppp).round() as i32;
-            let phys_h = (self.launcher_size.y * ppp).round() as i32;
-            SystemIntegration::center_on_cursor_monitor(Some((phys_w, phys_h)));
-            self.query.clear();
-            self.status_message = None;
-            self.selected = 0;
-            self.needs_focus = true;
-            self.update_filter();
-            SystemIntegration::bring_to_front();
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            ctx.request_repaint();
-        } else if close_menu {
-            self.mode = UiMode::Launcher {
-                focused_once: false,
-            };
-            self.restore_launcher_viewport(ctx);
-            if blurred && !esc {
-                self.system.hide_window_on_blur(ctx);
-            } else {
-                self.system.hide_window(ctx);
+        match chosen {
+            Some(0) => self.open_launcher_from_overlay(ctx),
+            Some(1) => self.open_log_view(ctx),
+            Some(2) => std::process::exit(0),
+            _ if close_menu => {
+                self.mode = UiMode::Launcher {
+                    focused_once: false,
+                };
+                self.restore_launcher_viewport(ctx);
+                if blurred && !esc {
+                    self.system.hide_window_on_blur(ctx);
+                } else {
+                    self.system.hide_window(ctx);
+                }
             }
+            _ => {}
         }
     }
+
+    fn render_log_view(&mut self, ctx: &egui::Context) {
+        self.sync_logs();
+
+        let (mut filter, mut auto_scroll) = match self.mode {
+            UiMode::LogView {
+                filter,
+                auto_scroll,
+            } => (filter, auto_scroll),
+            UiMode::Launcher { .. } | UiMode::TrayMenu { .. } => return,
+        };
+
+        let (esc, copy_shortcut) = ctx.input(|i| {
+            (
+                i.key_pressed(Key::Escape),
+                i.modifiers.ctrl && i.key_pressed(Key::C),
+            )
+        });
+
+        if esc {
+            self.mode = UiMode::Launcher {
+                focused_once: false,
+            };
+            self.restore_launcher_viewport(ctx);
+            self.system.hide_window(ctx);
+            return;
+        }
+
+        let filtered_indices: Vec<usize> = self
+            .cached_logs
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| filter.matches(entry.level))
+            .map(|(idx, _)| idx)
+            .collect();
+
+        let mut copy_requested = copy_shortcut;
+        let mut clear_requested = false;
+        let mut close_requested = false;
+        let mut open_launcher_requested = false;
+
+        let frame = egui::Frame::new()
+            .fill(BG_DARK)
+            .stroke(Stroke::new(1.0_f32, ACCENT_RED))
+            .inner_margin(Margin::same(12));
+
+        egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
+            // Header bar (draggable title + filter toggles)
+            ui.horizontal(|ui| {
+                let title_resp = ui.add(
+                    egui::Label::new(
+                        RichText::new("REPLIKA // SYSTEM LOGS")
+                            .monospace()
+                            .strong()
+                            .size(11.5)
+                            .color(ACCENT_RED),
+                    )
+                    .sense(egui::Sense::drag()),
+                );
+                if title_resp.drag_started() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+
+                ui.label(
+                    RichText::new(format!(
+                        "[{}/{}]",
+                        filtered_indices.len(),
+                        self.cached_logs.len()
+                    ))
+                    .monospace()
+                    .size(10.5)
+                    .color(TEXT_MUTED),
+                );
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if render_toolbar_button(ui, "X", false, true) {
+                        close_requested = true;
+                    }
+                    ui.add_space(4.0);
+                    if render_toolbar_button(ui, "ERR", filter == LogFilter::ErrorOnly, false) {
+                        filter = LogFilter::ErrorOnly;
+                    }
+                    if render_toolbar_button(ui, "WRN+", filter == LogFilter::WarnError, false) {
+                        filter = LogFilter::WarnError;
+                    }
+                    if render_toolbar_button(ui, "ALL", filter == LogFilter::All, false) {
+                        filter = LogFilter::All;
+                    }
+                    ui.add_space(4.0);
+                    if render_toolbar_button(ui, "TAIL", auto_scroll, false) {
+                        auto_scroll = !auto_scroll;
+                    }
+                });
+            });
+
+            ui.add_space(8.0);
+
+            // Virtualized log stream
+            let list_height = (ui.available_height() - 34.0).max(80.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), list_height),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    if filtered_indices.is_empty() {
+                        ui.add_space(16.0);
+                        ui.label(
+                            RichText::new("NO LOG ENTRIES")
+                                .monospace()
+                                .size(11.5)
+                                .color(TEXT_MUTED),
+                        );
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .id_salt("replika_log_scroll")
+                            .auto_shrink([false, false])
+                            .stick_to_bottom(auto_scroll)
+                            .show_rows(
+                                ui,
+                                LOG_ROW_HEIGHT,
+                                filtered_indices.len(),
+                                |ui, row_range| {
+                                    for row_idx in row_range {
+                                        let entry = &self.cached_logs[filtered_indices[row_idx]];
+                                        render_log_row(ui, entry, row_idx);
+                                    }
+                                },
+                            );
+                    }
+                },
+            );
+
+            ui.add_space(8.0);
+
+            // Footer bar
+            ui.horizontal(|ui| {
+                let status = self
+                    .log_status_message
+                    .as_deref()
+                    .unwrap_or("ESC CLOSE // CTRL+C COPY // DRAG HEADER TO MOVE");
+                ui.label(
+                    RichText::new(status)
+                        .monospace()
+                        .size(10.0)
+                        .color(TEXT_MUTED),
+                );
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if render_toolbar_button(ui, "CLOSE", false, true) {
+                        close_requested = true;
+                    }
+                    if render_toolbar_button(ui, "LAUNCHER", false, false) {
+                        open_launcher_requested = true;
+                    }
+                    if render_toolbar_button(ui, "CLEAR", false, false) {
+                        clear_requested = true;
+                    }
+                    if render_toolbar_button(ui, "COPY", false, false) {
+                        copy_requested = true;
+                    }
+                });
+            });
+        });
+
+        if let UiMode::LogView {
+            filter: mode_filter,
+            auto_scroll: mode_auto_scroll,
+        } = &mut self.mode
+        {
+            *mode_filter = filter;
+            *mode_auto_scroll = auto_scroll;
+        }
+
+        if copy_requested {
+            let refs: Vec<&LogEntry> = filtered_indices
+                .iter()
+                .map(|&idx| &self.cached_logs[idx])
+                .collect();
+            ctx.copy_text(loggers::format_entries(&refs));
+            self.log_status_message = Some(format!("COPIED {} ENTRIES", refs.len()));
+        }
+
+        if clear_requested {
+            loggers::clear();
+            self.sync_logs();
+            self.log_status_message = Some("LOG BUFFER CLEARED".to_string());
+        }
+
+        if open_launcher_requested {
+            self.open_launcher_from_overlay(ctx);
+        } else if close_requested {
+            self.mode = UiMode::Launcher {
+                focused_once: false,
+            };
+            self.restore_launcher_viewport(ctx);
+            self.system.hide_window(ctx);
+        }
+    }
+}
+
+fn render_tray_button(ui: &mut egui::Ui, label: &str, selected: bool, text_color: Color32) -> bool {
+    let fill = if selected { BG_SELECTED } else { BG_PANEL };
+    let stroke = if selected {
+        Stroke::new(1.0_f32, ACCENT_RED)
+    } else {
+        Stroke::new(1.0_f32, BORDER_SUBTLE)
+    };
+    let prefix = if selected { "> " } else { "  " };
+
+    ui.add_sized(
+        Vec2::new(ui.available_width(), 26.0),
+        egui::Button::new(
+            RichText::new(format!("{prefix}{label}"))
+                .monospace()
+                .size(11.5)
+                .color(text_color),
+        )
+        .fill(fill)
+        .stroke(stroke),
+    )
+    .clicked()
+}
+
+fn render_toolbar_button(ui: &mut egui::Ui, label: &str, active: bool, danger: bool) -> bool {
+    let fill = if active { BG_SELECTED } else { BG_PANEL };
+    let stroke = if active || danger {
+        Stroke::new(1.0_f32, ACCENT_RED)
+    } else {
+        Stroke::new(1.0_f32, BORDER_SUBTLE)
+    };
+    let text_color = if active || danger {
+        ACCENT_RED
+    } else {
+        TEXT_PRIMARY
+    };
+
+    ui.add(
+        egui::Button::new(
+            RichText::new(label)
+                .monospace()
+                .size(10.0)
+                .color(text_color),
+        )
+        .fill(fill)
+        .stroke(stroke),
+    )
+    .clicked()
+}
+
+fn render_log_row(ui: &mut egui::Ui, entry: &LogEntry, row_idx: usize) {
+    let width = ui.available_width();
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(width, LOG_ROW_HEIGHT), egui::Sense::hover());
+
+    let bg = if entry.level == LogLevel::Error {
+        BG_ERR_ROW
+    } else if row_idx & 1 == 1 {
+        BG_PANEL
+    } else {
+        BG_DARK
+    };
+    ui.painter().rect_filled(rect, egui::CornerRadius::ZERO, bg);
+
+    let level_color = match entry.level {
+        LogLevel::Info => TEXT_MUTED,
+        LogLevel::Warn => ACCENT_AMBER,
+        LogLevel::Error => ACCENT_RED,
+    };
+
+    let y = rect.center().y;
+    let painter = ui.painter().with_clip_rect(rect);
+
+    painter.text(
+        Pos2::new(rect.min.x + 8.0, y),
+        egui::Align2::LEFT_CENTER,
+        &entry.timestamp,
+        egui::FontId::monospace(10.5),
+        TEXT_MUTED,
+    );
+    painter.text(
+        Pos2::new(rect.min.x + 98.0, y),
+        egui::Align2::LEFT_CENTER,
+        entry.level.tag(),
+        egui::FontId::monospace(10.5),
+        level_color,
+    );
+    painter.text(
+        Pos2::new(rect.min.x + 130.0, y),
+        egui::Align2::LEFT_CENTER,
+        format!("[{}]", entry.target),
+        egui::FontId::monospace(10.5),
+        TEXT_MUTED,
+    );
+
+    let msg_clip = egui::Rect::from_min_max(
+        Pos2::new(rect.min.x + 174.0, rect.min.y),
+        Pos2::new((rect.max.x - 8.0).max(rect.min.x + 174.0), rect.max.y),
+    );
+    ui.painter().with_clip_rect(msg_clip).text(
+        Pos2::new(msg_clip.min.x, y),
+        egui::Align2::LEFT_CENTER,
+        &entry.message,
+        egui::FontId::monospace(11.0),
+        TEXT_PRIMARY,
+    );
+
+    response.on_hover_text(format!(
+        "[{}] [{}] [{}] {}",
+        entry.timestamp,
+        entry.level.tag(),
+        entry.target,
+        entry.message
+    ));
 }
 
 fn render_row(
@@ -473,6 +837,11 @@ impl eframe::App for ReplikaApp {
 
         if matches!(self.mode, UiMode::TrayMenu { .. }) {
             self.render_tray_menu(ctx);
+            return;
+        }
+
+        if matches!(self.mode, UiMode::LogView { .. }) {
+            self.render_log_view(ctx);
             return;
         }
 
@@ -634,5 +1003,28 @@ mod tests {
         assert!(!is_reload_command(":relo"));
         assert!(!is_reload_command("reload"));
         assert!(!is_reload_command(""));
+    }
+
+    #[test]
+    fn tray_menu_navigation_wraps_cleanly() {
+        assert_eq!(tray_menu_next_index(0, 1, 3), 1);
+        assert_eq!(tray_menu_next_index(2, 1, 3), 0);
+        assert_eq!(tray_menu_next_index(0, -1, 3), 2);
+        assert_eq!(tray_menu_next_index(1, -1, 3), 0);
+    }
+
+    #[test]
+    fn log_filter_matches_expected_levels() {
+        assert!(LogFilter::All.matches(LogLevel::Info));
+        assert!(LogFilter::All.matches(LogLevel::Warn));
+        assert!(LogFilter::All.matches(LogLevel::Error));
+
+        assert!(!LogFilter::WarnError.matches(LogLevel::Info));
+        assert!(LogFilter::WarnError.matches(LogLevel::Warn));
+        assert!(LogFilter::WarnError.matches(LogLevel::Error));
+
+        assert!(!LogFilter::ErrorOnly.matches(LogLevel::Info));
+        assert!(!LogFilter::ErrorOnly.matches(LogLevel::Warn));
+        assert!(LogFilter::ErrorOnly.matches(LogLevel::Error));
     }
 }
