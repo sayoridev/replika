@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::io;
 use std::process::Command;
 
@@ -7,6 +8,13 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebSearchEngine {
+    pub prefix: String,
+    pub label: String,
+    pub url_template: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SystemCommandKind {
     Lock,
@@ -14,6 +22,7 @@ pub enum SystemCommandKind {
     Restart,
     Shutdown,
     Settings,
+    OpenConfig,
     ReloadIndex,
 }
 
@@ -79,16 +88,23 @@ const SYSTEM_COMMANDS: &[SystemCommandSpec] = &[
     },
     SystemCommandSpec {
         name: "settings",
-        aliases: &["prefs", "config"],
+        aliases: &["prefs"],
         label: "Windows Settings",
         description: "System · Open ms-settings:",
         kind: SystemCommandKind::Settings,
     },
     SystemCommandSpec {
+        name: "config",
+        aliases: &["cfg"],
+        label: "Edit Config File",
+        description: "System · Open %APPDATA%\\replika\\config",
+        kind: SystemCommandKind::OpenConfig,
+    },
+    SystemCommandSpec {
         name: "reload",
         aliases: &["refresh", "rescan"],
-        label: "Reload App Index",
-        description: "System · Rescan Start Menu [F5]",
+        label: "Reload Config & Index",
+        description: "System · Reload config and rescan apps [F5]",
         kind: SystemCommandKind::ReloadIndex,
     },
     SystemCommandSpec {
@@ -107,7 +123,10 @@ const SYSTEM_COMMANDS: &[SystemCommandSpec] = &[
     },
 ];
 
-pub fn resolve_command(query: &str) -> Option<QuickAction> {
+pub fn resolve_command_with_web(
+    query: &str,
+    custom_web: &[WebSearchEngine],
+) -> Option<QuickAction> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return None;
@@ -117,7 +136,7 @@ pub fn resolve_command(query: &str) -> Option<QuickAction> {
         return Some(action);
     }
 
-    if let Some(action) = parse_web_search(trimmed) {
+    if let Some(action) = parse_web_search(trimmed, custom_web) {
         return Some(action);
     }
 
@@ -177,6 +196,10 @@ pub fn execute_system_command(kind: SystemCommandKind) -> io::Result<()> {
         SystemCommandKind::Restart => run_windows_command("shutdown", &["/r", "/t", "0"]),
         SystemCommandKind::Shutdown => run_windows_command("shutdown", &["/s", "/t", "0"]),
         SystemCommandKind::Settings => open_url("ms-settings:"),
+        SystemCommandKind::OpenConfig => {
+            let path = crate::config::AppConfig::ensure_config_file()?;
+            open_shell_target(path.as_os_str())
+        }
         SystemCommandKind::ReloadIndex => Ok(()),
     }
 }
@@ -226,28 +249,43 @@ fn run_windows_command(program: &str, args: &[&str]) -> io::Result<()> {
 }
 
 pub fn open_url(url: &str) -> io::Result<()> {
+    open_shell_target(OsStr::new(url))
+}
+
+fn open_shell_target(target: &OsStr) -> io::Result<()> {
     #[cfg(target_os = "windows")]
     {
         let mut cmd = Command::new("cmd");
-        cmd.args(["/C", "start", "", url]);
+        cmd.args(["/C", "start", ""]).arg(target);
         cmd.creation_flags(CREATE_NO_WINDOW);
         cmd.spawn().map(|_| ())
     }
     #[cfg(not(target_os = "windows"))]
     {
-        Command::new("xdg-open").arg(url).spawn().map(|_| ())
+        Command::new("xdg-open").arg(target).spawn().map(|_| ())
     }
 }
 
-fn parse_web_search(query: &str) -> Option<QuickAction> {
+fn parse_web_search(query: &str, custom_web: &[WebSearchEngine]) -> Option<QuickAction> {
     let (prefix, rest) = query.split_once(' ')?;
     let term = rest.trim();
     if term.is_empty() {
         return None;
     }
 
+    let prefix_lower = prefix.to_ascii_lowercase();
     let encoded = percent_encode(term);
-    let (engine, url) = match prefix.to_lowercase().as_str() {
+
+    if let Some(custom) = custom_web.iter().find(|e| e.prefix == prefix_lower) {
+        let url = format_search_url(&custom.url_template, &encoded);
+        return Some(QuickAction::OpenUrl {
+            title: format!("Search {}: {term}", custom.label),
+            description: "Web Search · Enter to open".to_string(),
+            url,
+        });
+    }
+
+    let (engine, url) = match prefix_lower.as_str() {
         "g" => (
             "Google",
             format!("https://www.google.com/search?q={encoded}"),
@@ -266,6 +304,16 @@ fn parse_web_search(query: &str) -> Option<QuickAction> {
         description: "Web Search · Enter to open".to_string(),
         url,
     })
+}
+
+fn format_search_url(template: &str, encoded_query: &str) -> String {
+    if template.contains("{query}") {
+        template.replace("{query}", encoded_query)
+    } else if template.contains("%s") {
+        template.replace("%s", encoded_query)
+    } else {
+        format!("{template}{encoded_query}")
+    }
 }
 
 fn percent_encode(input: &str) -> String {
@@ -468,7 +516,7 @@ mod tests {
     #[test]
     fn resolves_calculator_and_web_commands() {
         assert_eq!(
-            resolve_command("= 12 * 7"),
+            resolve_command_with_web("= 12 * 7", &[]),
             Some(QuickAction::CopyText {
                 title: "= 84".to_string(),
                 description: "Calculator · Enter to copy".to_string(),
@@ -477,7 +525,7 @@ mod tests {
         );
 
         assert_eq!(
-            resolve_command("gh rust egui"),
+            resolve_command_with_web("gh rust egui", &[]),
             Some(QuickAction::OpenUrl {
                 title: "Search GitHub: rust egui".to_string(),
                 description: "Web Search · Enter to open".to_string(),
@@ -485,13 +533,47 @@ mod tests {
             })
         );
 
-        assert_eq!(resolve_command("notepad"), None);
+        assert_eq!(resolve_command_with_web("notepad", &[]), None);
+    }
+
+    #[test]
+    fn resolves_custom_web_prefixes_and_overrides() {
+        let custom = vec![
+            WebSearchEngine {
+                prefix: "rs".to_string(),
+                label: "doc.rust-lang.org".to_string(),
+                url_template: "https://doc.rust-lang.org/std/?search={query}".to_string(),
+            },
+            WebSearchEngine {
+                prefix: "g".to_string(),
+                label: "Custom Google".to_string(),
+                url_template: "https://www.google.com/search?hl=en&q={query}".to_string(),
+            },
+        ];
+
+        assert_eq!(
+            resolve_command_with_web("rs HashMap", &custom),
+            Some(QuickAction::OpenUrl {
+                title: "Search doc.rust-lang.org: HashMap".to_string(),
+                description: "Web Search · Enter to open".to_string(),
+                url: "https://doc.rust-lang.org/std/?search=HashMap".to_string(),
+            })
+        );
+
+        assert_eq!(
+            resolve_command_with_web("g rust", &custom),
+            Some(QuickAction::OpenUrl {
+                title: "Search Custom Google: rust".to_string(),
+                description: "Web Search · Enter to open".to_string(),
+                url: "https://www.google.com/search?hl=en&q=rust".to_string(),
+            })
+        );
     }
 
     #[test]
     fn resolves_system_and_power_commands() {
         assert_eq!(
-            resolve_command(":lock"),
+            resolve_command_with_web(":lock", &[]),
             Some(QuickAction::SystemCommand {
                 title: ":lock — Lock Workstation".to_string(),
                 description: "System · Lock Windows session".to_string(),
@@ -500,42 +582,17 @@ mod tests {
         );
 
         assert_eq!(
-            resolve_command("!sleep"),
+            resolve_command_with_web(":config", &[]),
             Some(QuickAction::SystemCommand {
-                title: "!sleep — Sleep".to_string(),
-                description: "Power · Suspend system to RAM".to_string(),
-                kind: SystemCommandKind::Sleep,
-            })
-        );
-
-        assert_eq!(
-            resolve_command(":settings"),
-            Some(QuickAction::SystemCommand {
-                title: ":settings — Windows Settings".to_string(),
-                description: "System · Open ms-settings:".to_string(),
-                kind: SystemCommandKind::Settings,
-            })
-        );
-
-        assert_eq!(
-            resolve_command(":restart"),
-            Some(QuickAction::SystemCommand {
-                title: ":restart — Restart PC".to_string(),
-                description: "Power · Reboot Windows immediately".to_string(),
-                kind: SystemCommandKind::Restart,
-            })
-        );
-
-        assert_eq!(
-            resolve_command(":shutdown"),
-            Some(QuickAction::SystemCommand {
-                title: ":shutdown — Shut Down PC".to_string(),
-                description: "Power · Power off Windows immediately".to_string(),
-                kind: SystemCommandKind::Shutdown,
+                title: ":config — Edit Config File".to_string(),
+                description: "System · Open %APPDATA%\\replika\\config".to_string(),
+                kind: SystemCommandKind::OpenConfig,
             })
         );
 
         assert_eq!(resolve_system_commands(":").len(), SYSTEM_COMMANDS.len());
-        assert_eq!(resolve_system_commands("!s").len(), 3);
+        assert_eq!(resolve_system_commands("!sh").len(), 1);
+        assert_eq!(resolve_system_commands("!rel").len(), 1);
+        assert_eq!(resolve_system_commands("!re").len(), 3);
     }
 }

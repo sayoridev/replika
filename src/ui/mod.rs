@@ -4,11 +4,12 @@ use eframe::egui::text::{CCursor, CCursorRange};
 use eframe::egui::{self, Color32, Key, Margin, Pos2, Rect, RichText, Stroke, Vec2};
 
 use crate::commands::{
-    QuickAction, SystemCommandKind, execute_system_command, open_url, resolve_command,
+    QuickAction, SystemCommandKind, execute_system_command, open_url, resolve_command_with_web,
     resolve_system_commands,
 };
+use crate::config::AppConfig;
 use crate::history::LaunchHistory;
-use crate::indexer::load_items;
+use crate::indexer::load_items_with_extra_dirs;
 use crate::launcher::{LauncherItem, launch_item, launch_item_elevated};
 use crate::loggers::{self, LogEntry, LogLevel};
 use crate::search::rank_items;
@@ -167,6 +168,7 @@ fn tray_menu_next_index(current: usize, delta: isize, count: usize) -> usize {
 }
 
 pub struct ReplikaApp {
+    config: AppConfig,
     query: String,
     items: Vec<LauncherItem>,
     history: LaunchHistory,
@@ -198,7 +200,8 @@ impl ReplikaApp {
         let theme = Theme::from_windows();
         apply_theme_style(&cc.egui_ctx, &theme);
 
-        let items = load_items();
+        let config = AppConfig::load_or_create();
+        let items = load_items_with_extra_dirs(&config.extra_dirs);
         loggers::info(
             "IDX",
             format!("Initial index loaded: {} entries", items.len()),
@@ -207,10 +210,12 @@ impl ReplikaApp {
         let filtered_indices = rank_items(&items, "", &history);
         let count_label = format!("{} / {}", filtered_indices.len(), items.len());
         let autostart_enabled = SystemIntegration::is_autostart_enabled();
-        let system = SystemIntegration::init(&cc.egui_ctx, theme.accent_rgb());
+        let system =
+            SystemIntegration::init(&cc.egui_ctx, theme.accent_rgb(), config.hotkey.clone());
         let (log_revision, cached_logs) = loggers::snapshot();
 
         Self {
+            config,
             query: String::new(),
             items,
             history,
@@ -350,7 +355,9 @@ impl ReplikaApp {
             return;
         }
 
-        self.quick_actions = resolve_command(&self.query).into_iter().collect();
+        self.quick_actions = resolve_command_with_web(&self.query, &self.config.web_searches)
+            .into_iter()
+            .collect();
         self.filtered_indices = rank_items(&self.items, &self.query, &self.history);
         let total = self.total_results();
         self.count_label = format!("{} / {}", total, self.items.len());
@@ -393,7 +400,9 @@ impl ReplikaApp {
             return;
         }
 
-        self.items = load_items();
+        self.config = AppConfig::load_or_create();
+        self.system.update_hotkey(self.config.hotkey.clone());
+        self.items = load_items_with_extra_dirs(&self.config.extra_dirs);
         loggers::info(
             "IDX",
             format!("Index reloaded: {} entries", self.items.len()),
@@ -405,7 +414,7 @@ impl ReplikaApp {
         }
         self.update_filter();
         self.status_notice = Some(StatusNotice {
-            message: format!("INDEX RELOADED // {} ENTRIES", self.items.len()),
+            message: format!("CONFIG & INDEX RELOADED // {} ENTRIES", self.items.len()),
             is_error: false,
         });
         self.trigger_border_flash(false);
@@ -1293,7 +1302,7 @@ impl eframe::App for ReplikaApp {
             let input_response = ui.add_sized(
                 Vec2::new(ui.available_width(), 34.0),
                 egui::TextEdit::singleline(&mut self.query)
-                    .hint_text("Apps, 'w ' / Tab (windows), :lock / :sleep, math, g/gh/yt...")
+                    .hint_text("Apps, 'w ' / Tab (windows), :config / :lock, math, g/gh/yt...")
                     .font(egui::TextStyle::Monospace)
                     .margin(Margin::symmetric(10, 8)),
             );

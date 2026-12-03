@@ -26,6 +26,6 @@
 - [x] **SIGNALIS-style visual feedback**: Small theme-consistent details (e.g., a mode indicator in the top-right like [MODE: APPS] / [MODE: WIN] / [MODE: SYS], or a brief flash on the red border when copying a math result to the clipboard) add strong personality at zero cost.
 - [x] **Autostart with Windows**: Tray menu toggle (`AUTOSTART [ON/OFF]`) backed by `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
 - [x] **Run as Administrator (`Ctrl+Enter`)**: Launches the selected application or shortcut with elevated privileges via `ShellExecuteW` (`"runas"` verb).
+- [ ] - [x] **Lightweight config file (`%APPDATA%\replika\config`)**: Zero-dependency `key = value` parser supporting custom global hotkeys, extra indexed folders (`extra_dir` / `extra_dirs` with `%ENV%` expansion), custom web search prefixes (`web.<prefix>`), and live reload via `F5` / `:reload` (plus `:config` to open the file).
 
 ## TODO
-- [ ] **Lightweight config file (config.toml or simple key=value)**: Without pulling in serde (which increases compile times and bloats the binary), you can read a minimal plain-text file in %APPDATA%\replika\config to customize the global hotkey, extra folders to index, or custom web prefixes (g, gh, yt, etc.).

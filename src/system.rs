@@ -63,7 +63,9 @@ pub struct WindowEntry {
 }
 
 pub struct SystemIntegration {
-    _hotkey_manager: Option<GlobalHotKeyManager>,
+    hotkey_manager: Option<GlobalHotKeyManager>,
+    active_hotkey: Option<HotKey>,
+    active_hotkey_id: Arc<AtomicU64>,
     tray_icon: Option<TrayIcon>,
     visible: Arc<AtomicBool>,
     rx: Receiver<SystemEvent>,
@@ -71,24 +73,78 @@ pub struct SystemIntegration {
 }
 
 impl SystemIntegration {
-    pub fn init(ctx: &egui::Context, accent_rgb: [u8; 3]) -> Self {
+    pub fn init(
+        ctx: &egui::Context,
+        accent_rgb: [u8; 3],
+        custom_hotkey: Option<(HotKey, String)>,
+    ) -> Self {
         let _ = PROCESS_START.get_or_init(Instant::now);
         let visible = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
+        let active_hotkey_id = Arc::new(AtomicU64::new(u64::MAX));
 
-        let (hotkey_manager, hotkey_label) =
-            setup_hotkey(ctx.clone(), Arc::clone(&visible), tx.clone());
+        let (hotkey_manager, active_hotkey, hotkey_label) = setup_hotkey(
+            ctx.clone(),
+            Arc::clone(&visible),
+            tx.clone(),
+            Arc::clone(&active_hotkey_id),
+            custom_hotkey,
+        );
         let tray_icon = setup_tray(ctx.clone(), Arc::clone(&visible), tx, accent_rgb);
 
         set_native_visibility(false);
         loggers::info("SYS", "Window initialized hidden in system tray");
 
         Self {
-            _hotkey_manager: hotkey_manager,
+            hotkey_manager,
+            active_hotkey,
+            active_hotkey_id,
             tray_icon,
             visible,
             rx,
             hotkey_label,
+        }
+    }
+
+    pub fn update_hotkey(&mut self, custom_hotkey: Option<(HotKey, String)>) {
+        let Some(manager) = &self.hotkey_manager else {
+            return;
+        };
+
+        let (target_hk, target_label) = custom_hotkey.unwrap_or_else(|| {
+            (
+                HotKey::new(Some(Modifiers::ALT), Code::Space),
+                "Alt+Space".to_string(),
+            )
+        });
+
+        if self.active_hotkey == Some(target_hk) {
+            return;
+        }
+
+        let previous_hk = self.active_hotkey;
+        if let Some(old) = previous_hk {
+            let _ = manager.unregister(old);
+        }
+
+        if manager.register(target_hk).is_ok() {
+            self.active_hotkey = Some(target_hk);
+            self.active_hotkey_id
+                .store(u64::from(target_hk.id()), Ordering::Release);
+            self.hotkey_label = target_label.clone();
+            loggers::info("SYS", format!("Updated global hotkey to: {target_label}"));
+        } else {
+            loggers::warn(
+                "SYS",
+                format!("Failed to register configured hotkey '{target_label}'; keeping previous"),
+            );
+            if let Some(old) = previous_hk
+                && manager.register(old).is_ok()
+            {
+                self.active_hotkey = Some(old);
+                self.active_hotkey_id
+                    .store(u64::from(old.id()), Ordering::Release);
+            }
         }
     }
 
@@ -564,16 +620,40 @@ fn setup_hotkey(
     ctx: egui::Context,
     visible: Arc<AtomicBool>,
     tx: mpsc::Sender<SystemEvent>,
-) -> (Option<GlobalHotKeyManager>, String) {
+    active_hotkey_id: Arc<AtomicU64>,
+    custom_hotkey: Option<(HotKey, String)>,
+) -> (Option<GlobalHotKeyManager>, Option<HotKey>, String) {
     let Ok(manager) = GlobalHotKeyManager::new() else {
         loggers::warn("SYS", "Failed to create GlobalHotKeyManager");
-        return (None, "NONE".to_string());
+        return (None, None, "NONE".to_string());
     };
 
     let primary = HotKey::new(Some(Modifiers::ALT), Code::Space);
     let fallback = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::Space);
 
-    let (hotkey, label) = if manager.register(primary).is_ok() {
+    let registered = if let Some((custom_hk, custom_label)) = custom_hotkey {
+        if manager.register(custom_hk).is_ok() {
+            loggers::info(
+                "SYS",
+                format!("Registered configured global hotkey: {custom_label}"),
+            );
+            Some((custom_hk, custom_label))
+        } else {
+            loggers::warn(
+                "SYS",
+                format!(
+                    "Configured hotkey '{custom_label}' unavailable; falling back to Alt+Space"
+                ),
+            );
+            None
+        }
+    } else {
+        None
+    };
+
+    let (hotkey, label) = if let Some(pair) = registered {
+        pair
+    } else if manager.register(primary).is_ok() {
         loggers::info("SYS", "Registered global hotkey: Alt+Space");
         (primary, "Alt+Space".to_string())
     } else if manager.register(fallback).is_ok() {
@@ -584,17 +664,18 @@ fn setup_hotkey(
         (fallback, "Ctrl+Alt+Space".to_string())
     } else {
         loggers::warn("SYS", "Failed to register any global hotkey");
-        return (None, "NONE".to_string());
+        return (None, None, "NONE".to_string());
     };
 
-    let hotkey_id = hotkey.id();
+    active_hotkey_id.store(u64::from(hotkey.id()), Ordering::Release);
     GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
-        if event.id == hotkey_id && event.state == HotKeyState::Pressed {
+        let target_id = active_hotkey_id.load(Ordering::Acquire);
+        if u64::from(event.id) == target_id && event.state == HotKeyState::Pressed {
             toggle_visibility(&ctx, &visible, &tx);
         }
     }));
 
-    (Some(manager), label)
+    (Some(manager), Some(hotkey), label)
 }
 
 fn setup_tray(
