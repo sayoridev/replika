@@ -24,8 +24,8 @@
 - [x] **Window Switcher (`w ` prefix or `Tab`)**: Enumerates visible top-level windows on demand via `EnumWindows` + `GetWindowTextW`, filters by window title or process name, restores minimized windows (`SW_RESTORE`), and activates with `SetForegroundWindow`.
 - [x] **System Commands / Power Menu (`:` or `!` prefix)**: Integrates `:lock` (`LockWorkStation`), `:sleep` (`SetSuspendState`), `:restart`, `:shutdown`, `:settings` (`ms-settings:`), and `:reload` into `QuickAction`.
 - [x] **SIGNALIS-style visual feedback**: Small theme-consistent details (e.g., a mode indicator in the top-right like [MODE: APPS] / [MODE: WIN] / [MODE: SYS], or a brief flash on the red border when copying a math result to the clipboard) add strong personality at zero cost.
+- [x] **Autostart with Windows**: Tray menu toggle (`AUTOSTART [ON/OFF]`) backed by `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+- [x] **Run as Administrator (`Ctrl+Enter`)**: Launches the selected application or shortcut with elevated privileges via `ShellExecuteW` (`"runas"` verb).
 
 ## TODO
-- [ ] **Run as Administrator (Ctrl+Enter)**: Allowing the selected item to launch with elevated privileges (via ShellExecuteW with the "runas" verb) is one of the most convenient features on Windows for terminals and dev tools.
 - [ ] **Lightweight config file (config.toml or simple key=value)**: Without pulling in serde (which increases compile times and bloats the binary), you can read a minimal plain-text file in %APPDATA%\replika\config to customize the global hotkey, extra folders to index, or custom web prefixes (g, gh, yt, etc.).
-- [ ] **Autostart with Windows**: An option in the tray menu (AUTOSTART [ON/OFF]) that creates or removes the registry key under HKCU\Software\Microsoft\Windows\CurrentVersion\Run.

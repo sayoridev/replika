@@ -1,3 +1,4 @@
+use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -8,11 +9,17 @@ use eframe::egui;
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use windows_sys::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, POINT, RECT};
+use windows_sys::Win32::Foundation::{
+    BOOL, CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HWND, LPARAM, POINT, RECT,
+};
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
 };
 use windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx;
+use windows_sys::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RRF_RT_REG_SZ, RegCloseKey, RegDeleteValueW,
+    RegGetValueW, RegOpenKeyExW, RegSetValueExW,
+};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
@@ -33,6 +40,8 @@ const DEFAULT_WIN_H: i32 = 420;
 const MIN_WIN_W: i32 = 480;
 const MIN_WIN_H: i32 = 300;
 const BLUR_TOGGLE_GUARD_MS: u64 = 300;
+const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const AUTOSTART_VALUE_NAME: &str = "REPLIKA";
 
 static CACHED_HWND: AtomicIsize = AtomicIsize::new(0);
 static PROCESS_START: OnceLock<Instant> = OnceLock::new();
@@ -92,6 +101,89 @@ impl SystemIntegration {
         };
         if let Err(err) = tray.set_icon(Some(icon)) {
             loggers::warn("SYS", format!("Failed to update tray icon: {err}"));
+        }
+    }
+
+    pub fn is_autostart_enabled() -> bool {
+        let subkey_w = encode_wide(RUN_SUBKEY);
+        let value_w = encode_wide(AUTOSTART_VALUE_NAME);
+        let mut data_size: u32 = 0;
+
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                subkey_w.as_ptr(),
+                value_w.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut data_size,
+            )
+        };
+
+        status == ERROR_SUCCESS && data_size > 2
+    }
+
+    pub fn set_autostart(enable: bool) -> io::Result<bool> {
+        let subkey_w = encode_wide(RUN_SUBKEY);
+        let value_w = encode_wide(AUTOSTART_VALUE_NAME);
+        let mut hkey: HKEY = std::ptr::null_mut();
+
+        let open_status = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey_w.as_ptr(),
+                0,
+                KEY_SET_VALUE,
+                &mut hkey,
+            )
+        };
+
+        if open_status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(open_status as i32));
+        }
+
+        let op_status = if enable {
+            match std::env::current_exe() {
+                Ok(exe_path) => {
+                    let cmd = format_autostart_command(&exe_path);
+                    let cmd_w = encode_wide(&cmd);
+                    let byte_len = std::mem::size_of_val(cmd_w.as_slice()) as u32;
+                    unsafe {
+                        RegSetValueExW(
+                            hkey,
+                            value_w.as_ptr(),
+                            0,
+                            REG_SZ,
+                            cmd_w.as_ptr().cast::<u8>(),
+                            byte_len,
+                        )
+                    }
+                }
+                Err(err) => {
+                    unsafe {
+                        RegCloseKey(hkey);
+                    }
+                    return Err(err);
+                }
+            }
+        } else {
+            let status = unsafe { RegDeleteValueW(hkey, value_w.as_ptr()) };
+            if status == ERROR_FILE_NOT_FOUND {
+                ERROR_SUCCESS
+            } else {
+                status
+            }
+        };
+
+        unsafe {
+            RegCloseKey(hkey);
+        }
+
+        if op_status == ERROR_SUCCESS {
+            Ok(enable)
+        } else {
+            Err(io::Error::from_raw_os_error(op_status as i32))
         }
     }
 
@@ -243,6 +335,14 @@ impl SystemIntegration {
             SetForegroundWindow(hwnd) != 0
         }
     }
+}
+
+fn encode_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn format_autostart_command(exe_path: &Path) -> String {
+    format!("\"{}\"", exe_path.display())
 }
 
 fn is_ignored_window_class(class_name: &str) -> bool {
@@ -615,5 +715,14 @@ mod tests {
         assert!(is_ignored_window_class("Progman"));
         assert!(is_ignored_window_class("Shell_TrayWnd"));
         assert!(!is_ignored_window_class("CASCADIA_HOSTING_WINDOW_CLASS"));
+    }
+
+    #[test]
+    fn quotes_executable_path_for_run_registry_key() {
+        let path = Path::new(r"C:\Program Files\REPLIKA\replika.exe");
+        assert_eq!(
+            format_autostart_command(path),
+            r#""C:\Program Files\REPLIKA\replika.exe""#
+        );
     }
 }

@@ -9,7 +9,7 @@ use crate::commands::{
 };
 use crate::history::LaunchHistory;
 use crate::indexer::load_items;
-use crate::launcher::{LauncherItem, launch_item};
+use crate::launcher::{LauncherItem, launch_item, launch_item_elevated};
 use crate::loggers::{self, LogEntry, LogLevel};
 use crate::search::rank_items;
 use crate::system::{SystemEvent, SystemIntegration, WindowEntry};
@@ -18,8 +18,8 @@ use crate::theme::Theme;
 const PAGE_STEP: usize = 5;
 const ROW_HEIGHT: f32 = 34.0;
 const LOG_ROW_HEIGHT: f32 = 20.0;
-const TRAY_MENU_SIZE: Vec2 = Vec2::new(210.0, 128.0);
-const TRAY_MENU_ITEM_COUNT: usize = 3;
+const TRAY_MENU_SIZE: Vec2 = Vec2::new(210.0, 158.0);
+const TRAY_MENU_ITEM_COUNT: usize = 4;
 const LOG_VIEW_SIZE: Vec2 = Vec2::new(680.0, 440.0);
 const BORDER_FLASH_DURATION: Duration = Duration::from_millis(260);
 
@@ -45,7 +45,7 @@ impl ActiveMode {
 
     fn hint(self) -> &'static str {
         match self {
-            Self::Apps => "TAB: WIN // :SYS // F5: RESCAN // ESC: HIDE",
+            Self::Apps => "TAB: WIN // CTRL+ENTER: ADMIN // :SYS // F5: RESCAN // ESC: HIDE",
             Self::Win => "TAB: APPS // ENTER: SWITCH // F5: REFRESH // ESC: HIDE",
             Self::Sys => "ENTER: EXECUTE // ESC: HIDE",
             Self::Calc => "ENTER: COPY RESULT // ESC: HIDE",
@@ -183,6 +183,7 @@ pub struct ReplikaApp {
     status_notice: Option<StatusNotice>,
     border_flash_until: Option<Instant>,
     border_flash_is_error: bool,
+    autostart_enabled: bool,
     system: SystemIntegration,
     theme: Theme,
     mode: UiMode,
@@ -205,6 +206,7 @@ impl ReplikaApp {
         let history = LaunchHistory::load();
         let filtered_indices = rank_items(&items, "", &history);
         let count_label = format!("{} / {}", filtered_indices.len(), items.len());
+        let autostart_enabled = SystemIntegration::is_autostart_enabled();
         let system = SystemIntegration::init(&cc.egui_ctx, theme.accent_rgb());
         let (log_revision, cached_logs) = loggers::snapshot();
 
@@ -225,6 +227,7 @@ impl ReplikaApp {
             status_notice: None,
             border_flash_until: None,
             border_flash_is_error: false,
+            autostart_enabled,
             system,
             theme,
             mode: UiMode::Launcher {
@@ -265,6 +268,25 @@ impl ReplikaApp {
     fn trigger_border_flash(&mut self, is_error: bool) {
         self.border_flash_until = Some(Instant::now() + BORDER_FLASH_DURATION);
         self.border_flash_is_error = is_error;
+    }
+
+    fn toggle_autostart(&mut self) {
+        let target = !self.autostart_enabled;
+        match SystemIntegration::set_autostart(target) {
+            Ok(enabled) => {
+                self.autostart_enabled = enabled;
+                loggers::info(
+                    "SYS",
+                    format!(
+                        "Windows autostart {}",
+                        if enabled { "enabled" } else { "disabled" }
+                    ),
+                );
+            }
+            Err(err) => {
+                loggers::error("SYS", format!("Failed to update autostart: {err}"));
+            }
+        }
     }
 
     fn refresh_theme(&mut self, ctx: &egui::Context) {
@@ -434,16 +456,18 @@ impl ReplikaApp {
     }
 
     fn handle_keyboard(&mut self, ctx: &egui::Context) {
-        let (escape, tab, f5, enter, down, up, page_down, page_up, home, end) =
-            ctx.input_mut(|i| {
+        let (escape, tab, f5, enter, elevated, down, up, page_down, page_up, home, end) = ctx
+            .input_mut(|i| {
                 let ctrl = i.modifiers.ctrl;
                 let empty_query = self.query.is_empty();
                 let tab_pressed = i.consume_key(egui::Modifiers::NONE, Key::Tab);
+                let enter_pressed = i.key_pressed(Key::Enter);
                 (
                     i.key_pressed(Key::Escape),
                     tab_pressed,
                     i.key_pressed(Key::F5),
-                    i.key_pressed(Key::Enter),
+                    enter_pressed,
+                    enter_pressed && ctrl,
                     i.key_pressed(Key::ArrowDown),
                     i.key_pressed(Key::ArrowUp),
                     i.key_pressed(Key::PageDown),
@@ -499,11 +523,11 @@ impl ReplikaApp {
         }
 
         if enter {
-            self.execute_selected(ctx);
+            self.execute_selected(ctx, elevated);
         }
     }
 
-    fn execute_selected(&mut self, ctx: &egui::Context) {
+    fn execute_selected(&mut self, ctx: &egui::Context, elevated: bool) {
         if self.window_mode_active {
             if let Some(&win_idx) = self.filtered_window_indices.get(self.selected) {
                 let win = self.open_windows[win_idx].clone();
@@ -570,9 +594,19 @@ impl ReplikaApp {
             .get(self.selected.saturating_sub(offset))
         {
             let item = &self.items[item_idx];
-            match launch_item(item) {
+            let result = if elevated {
+                launch_item_elevated(item)
+            } else {
+                launch_item(item)
+            };
+
+            match result {
                 Ok(()) => {
-                    loggers::info("LCH", format!("Launched '{}'", item.name));
+                    if elevated {
+                        loggers::info("LCH", format!("Launched '{}' as Administrator", item.name));
+                    } else {
+                        loggers::info("LCH", format!("Launched '{}'", item.name));
+                    }
                     self.history.record_launch(&item.name);
                     if let Err(err) = self.history.save() {
                         loggers::warn("HIS", format!("Failed to save launch history: {err}"));
@@ -630,6 +664,16 @@ impl ReplikaApp {
 
         let mut chosen: Option<usize> = None;
         let open_label = format!("OPEN [{}]", self.system.hotkey_label);
+        let autostart_label = if self.autostart_enabled {
+            "AUTOSTART [ON]"
+        } else {
+            "AUTOSTART [OFF]"
+        };
+        let autostart_color = if self.autostart_enabled {
+            theme.accent
+        } else {
+            theme.text_primary
+        };
 
         let frame = egui::Frame::new()
             .fill(theme.bg_dark)
@@ -649,18 +693,22 @@ impl ReplikaApp {
                 chosen = Some(0);
             }
             ui.add_space(4.0);
-            if render_tray_button(ui, &theme, "VIEW LOGS", selected == 1, theme.text_primary) {
+            if render_tray_button(ui, &theme, autostart_label, selected == 1, autostart_color) {
                 chosen = Some(1);
+            }
+            ui.add_space(4.0);
+            if render_tray_button(ui, &theme, "VIEW LOGS", selected == 2, theme.text_primary) {
+                chosen = Some(2);
             }
             ui.add_space(4.0);
             if render_tray_button(
                 ui,
                 &theme,
                 "TERMINATE // QUIT",
-                selected == 2,
+                selected == 3,
                 theme.status_error,
             ) {
-                chosen = Some(2);
+                chosen = Some(3);
             }
         });
 
@@ -670,8 +718,9 @@ impl ReplikaApp {
 
         match chosen {
             Some(0) => self.open_launcher_from_overlay(ctx),
-            Some(1) => self.open_log_view(ctx),
-            Some(2) => std::process::exit(0),
+            Some(1) => self.toggle_autostart(),
+            Some(2) => self.open_log_view(ctx),
+            Some(3) => std::process::exit(0),
             _ if close_menu => {
                 self.mode = UiMode::Launcher {
                     focused_once: false,
@@ -1118,6 +1167,7 @@ impl eframe::App for ReplikaApp {
                 }
                 SystemEvent::OpenTrayMenu(phys_x, phys_y) => {
                     self.refresh_theme(ctx);
+                    self.autostart_enabled = SystemIntegration::is_autostart_enabled();
                     self.border_flash_until = None;
                     let ppp = ctx.pixels_per_point();
                     let menu_pos = Pos2::new(
@@ -1386,7 +1436,8 @@ impl eframe::App for ReplikaApp {
             });
 
             if clicked_idx.is_some() {
-                self.execute_selected(ctx);
+                let ctrl = ctx.input(|i| i.modifiers.ctrl);
+                self.execute_selected(ctx, ctrl);
             }
         });
     }
@@ -1458,10 +1509,10 @@ mod tests {
 
     #[test]
     fn tray_menu_navigation_wraps_cleanly() {
-        assert_eq!(tray_menu_next_index(0, 1, 3), 1);
-        assert_eq!(tray_menu_next_index(2, 1, 3), 0);
-        assert_eq!(tray_menu_next_index(0, -1, 3), 2);
-        assert_eq!(tray_menu_next_index(1, -1, 3), 0);
+        assert_eq!(tray_menu_next_index(0, 1, 4), 1);
+        assert_eq!(tray_menu_next_index(3, 1, 4), 0);
+        assert_eq!(tray_menu_next_index(0, -1, 4), 3);
+        assert_eq!(tray_menu_next_index(1, -1, 4), 0);
     }
 
     #[test]

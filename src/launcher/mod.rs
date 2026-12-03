@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::io;
 use std::path::PathBuf;
 use std::process::Command;
@@ -110,5 +111,100 @@ pub fn launch_item(item: &LauncherItem) -> io::Result<()> {
             cmd.spawn()?;
             Ok(())
         }
+    }
+}
+
+pub fn launch_item_elevated(item: &LauncherItem) -> io::Result<()> {
+    match &item.target {
+        LaunchTarget::Command { program, args } => {
+            let params = if args.is_empty() {
+                None
+            } else {
+                Some(join_windows_args(args))
+            };
+            shell_execute_runas(OsStr::new(program), params.as_deref())
+        }
+        LaunchTarget::Shortcut(path) => shell_execute_runas(path.as_os_str(), None),
+    }
+}
+
+fn join_windows_args(args: &[String]) -> String {
+    args.iter()
+        .map(|arg| {
+            if arg.is_empty() || arg.contains([' ', '\t', '"']) {
+                format!("\"{}\"", arg.replace('"', "\\\""))
+            } else {
+                arg.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(windows)]
+fn encode_os_wide(s: &OsStr) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    s.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(windows)]
+fn shell_execute_runas(file: &OsStr, params: Option<&str>) -> io::Result<()> {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let verb_w = encode_os_wide(OsStr::new("runas"));
+    let file_w = encode_os_wide(file);
+    let params_w = params.map(|p| encode_os_wide(OsStr::new(p)));
+    let params_ptr = params_w.as_ref().map_or(std::ptr::null(), Vec::as_ptr);
+
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb_w.as_ptr(),
+            file_w.as_ptr(),
+            params_ptr,
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+
+    let code = result as isize;
+    if code > 32 {
+        Ok(())
+    } else {
+        let os_err = io::Error::last_os_error();
+        if os_err.raw_os_error().is_some_and(|c| c != 0) {
+            Err(os_err)
+        } else {
+            Err(io::Error::other(format!(
+                "ShellExecuteW failed with code {code}"
+            )))
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn shell_execute_runas(_file: &OsStr, _params: Option<&str>) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Run as Administrator is only supported on Windows",
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn joins_windows_arguments_with_quoting() {
+        let args = vec![
+            "-NoExit".to_string(),
+            "C:\\Program Files\\App".to_string(),
+            "plain".to_string(),
+        ];
+        assert_eq!(
+            join_windows_args(&args),
+            "-NoExit \"C:\\Program Files\\App\" plain"
+        );
     }
 }
