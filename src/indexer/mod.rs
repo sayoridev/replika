@@ -41,13 +41,12 @@ pub fn load_items() -> Vec<LauncherItem> {
     }
 
     for item in default_items() {
-        let key = item.name.to_lowercase();
-        if seen.insert(key) {
+        if seen.insert(item.name_lower.clone()) {
             items.push(item);
         }
     }
 
-    items.sort_by_key(|a| a.name.to_lowercase());
+    items.sort_by(|a, b| a.name_lower.cmp(&b.name_lower));
     items
 }
 
@@ -75,7 +74,7 @@ fn scan_dir(root: &Path, dir: &Path, items: &mut Vec<LauncherItem>, seen: &mut H
 
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
+        if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
             if is_ignored_dir(&path) {
                 continue;
             }
@@ -101,11 +100,12 @@ fn scan_dir(root: &Path, dir: &Path, items: &mut Vec<LauncherItem>, seen: &mut H
         }
 
         let description = build_description(root, &path);
-        items.push(LauncherItem {
-            name: name.to_string(),
+        let name = name.to_string();
+        items.push(LauncherItem::new(
+            name,
             description,
-            target: LaunchTarget::Shortcut(path),
-        });
+            LaunchTarget::Shortcut(path),
+        ));
     }
 }
 

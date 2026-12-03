@@ -17,60 +17,82 @@ pub enum LaunchTarget {
 #[derive(Debug, Clone)]
 pub struct LauncherItem {
     pub name: String,
+    pub name_lower: String,
     pub description: String,
+    pub description_lower: String,
     pub target: LaunchTarget,
+}
+
+impl LauncherItem {
+    pub fn new(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        target: LaunchTarget,
+    ) -> Self {
+        let name = name.into();
+        let description = description.into();
+        let name_lower = name.to_lowercase();
+        let description_lower = description.to_lowercase();
+        Self {
+            name,
+            name_lower,
+            description,
+            description_lower,
+            target,
+        }
+    }
 }
 
 pub fn default_items() -> Vec<LauncherItem> {
     vec![
-        LauncherItem {
-            name: "Notepad".to_string(),
-            description: "Windows Text Editor".to_string(),
-            target: LaunchTarget::Command {
+        LauncherItem::new(
+            "Notepad",
+            "Windows Text Editor",
+            LaunchTarget::Command {
                 program: "notepad.exe".to_string(),
                 args: Vec::new(),
             },
-        },
-        LauncherItem {
-            name: "Calculator".to_string(),
-            description: "Windows Calculator".to_string(),
-            target: LaunchTarget::Command {
+        ),
+        LauncherItem::new(
+            "Calculator",
+            "Windows Calculator",
+            LaunchTarget::Command {
                 program: "calc.exe".to_string(),
                 args: Vec::new(),
             },
-        },
-        LauncherItem {
-            name: "File Explorer".to_string(),
-            description: "Browse files and folders".to_string(),
-            target: LaunchTarget::Command {
+        ),
+        LauncherItem::new(
+            "File Explorer",
+            "Browse files and folders",
+            LaunchTarget::Command {
                 program: "explorer.exe".to_string(),
                 args: Vec::new(),
             },
-        },
-        LauncherItem {
-            name: "Command Prompt".to_string(),
-            description: "Windows command-line shell".to_string(),
-            target: LaunchTarget::Command {
+        ),
+        LauncherItem::new(
+            "Command Prompt",
+            "Windows command-line shell",
+            LaunchTarget::Command {
                 program: "cmd.exe".to_string(),
                 args: Vec::new(),
             },
-        },
-        LauncherItem {
-            name: "PowerShell".to_string(),
-            description: "Windows PowerShell".to_string(),
-            target: LaunchTarget::Command {
+        ),
+        LauncherItem::new(
+            "PowerShell",
+            "Windows PowerShell",
+            LaunchTarget::Command {
                 program: "powershell.exe".to_string(),
                 args: Vec::new(),
             },
-        },
-        LauncherItem {
-            name: "Task Manager".to_string(),
-            description: "Inspect processes and performance".to_string(),
-            target: LaunchTarget::Command {
+        ),
+        LauncherItem::new(
+            "Task Manager",
+            "Inspect processes and performance",
+            LaunchTarget::Command {
                 program: "taskmgr.exe".to_string(),
                 args: Vec::new(),
             },
-        },
+        ),
     ]
 }
 

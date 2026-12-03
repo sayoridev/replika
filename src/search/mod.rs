@@ -8,21 +8,21 @@ pub fn rank_items(items: &[LauncherItem], query: &str, history: &LaunchHistory) 
         indices.sort_by(|&idx_a, &idx_b| {
             let bonus_a = history.frecency_bonus(&items[idx_a].name);
             let bonus_b = history.frecency_bonus(&items[idx_b].name);
-            bonus_b.cmp(&bonus_a).then_with(|| {
-                items[idx_a]
-                    .name
-                    .to_lowercase()
-                    .cmp(&items[idx_b].name.to_lowercase())
-            })
+            bonus_b
+                .cmp(&bonus_a)
+                .then_with(|| items[idx_a].name_lower.cmp(&items[idx_b].name_lower))
         });
         return indices;
     }
+
+    let query_lower = trimmed.to_lowercase();
 
     let mut scored: Vec<(i32, usize)> = items
         .iter()
         .enumerate()
         .filter_map(|(idx, item)| {
-            score_item(item, trimmed).map(|score| (score + history.frecency_bonus(&item.name), idx))
+            score_item(item, &query_lower)
+                .map(|score| (score + history.frecency_bonus(&item.name), idx))
         })
         .collect();
 
@@ -30,20 +30,15 @@ pub fn rank_items(items: &[LauncherItem], query: &str, history: &LaunchHistory) 
         score_b
             .cmp(score_a)
             .then_with(|| items[*idx_a].name.len().cmp(&items[*idx_b].name.len()))
-            .then_with(|| {
-                items[*idx_a]
-                    .name
-                    .to_lowercase()
-                    .cmp(&items[*idx_b].name.to_lowercase())
-            })
+            .then_with(|| items[*idx_a].name_lower.cmp(&items[*idx_b].name_lower))
     });
 
     scored.into_iter().map(|(_, idx)| idx).collect()
 }
 
-fn score_item(item: &LauncherItem, query: &str) -> Option<i32> {
-    let name_score = score_field(&item.name, query);
-    let desc_score = score_field(&item.description, query).map(|s| s / 2);
+fn score_item(item: &LauncherItem, query_lower: &str) -> Option<i32> {
+    let name_score = score_field(&item.name_lower, query_lower);
+    let desc_score = score_field(&item.description_lower, query_lower).map(|s| s / 2);
 
     match (name_score, desc_score) {
         (Some(n), Some(d)) => Some(n.max(d) + 5),
@@ -53,20 +48,17 @@ fn score_item(item: &LauncherItem, query: &str) -> Option<i32> {
     }
 }
 
-fn score_field(text: &str, query: &str) -> Option<i32> {
-    let text_lower = text.to_lowercase();
-    let query_lower = query.to_lowercase();
-
+fn score_field(text_lower: &str, query_lower: &str) -> Option<i32> {
     if text_lower == query_lower {
         return Some(1000);
     }
 
-    if text_lower.starts_with(&query_lower) {
+    if text_lower.starts_with(query_lower) {
         return Some(850 - (text_lower.len() as i32 - query_lower.len() as i32).min(150));
     }
 
-    if let Some(pos) = text_lower.find(&query_lower) {
-        let boundary_bonus = if pos == 0 || is_boundary_before(&text_lower, pos) {
+    if let Some(pos) = text_lower.find(query_lower) {
+        let boundary_bonus = if pos == 0 || is_boundary_before(text_lower, pos) {
             80
         } else {
             0
@@ -74,7 +66,7 @@ fn score_field(text: &str, query: &str) -> Option<i32> {
         return Some(650 + boundary_bonus - (pos as i32 * 2).min(120));
     }
 
-    fuzzy_subsequence_score(&text_lower, &query_lower)
+    fuzzy_subsequence_score(text_lower, query_lower)
 }
 
 fn is_boundary_before(text: &str, byte_idx: usize) -> bool {
@@ -84,48 +76,42 @@ fn is_boundary_before(text: &str, byte_idx: usize) -> bool {
         .is_some_and(|c| !c.is_alphanumeric())
 }
 
-fn fuzzy_subsequence_score(text: &str, query: &str) -> Option<i32> {
-    let text_chars: Vec<char> = text.chars().collect();
-    let query_chars: Vec<char> = query.chars().filter(|c| !c.is_whitespace()).collect();
-    if query_chars.is_empty() {
-        return None;
-    }
+fn fuzzy_subsequence_score(text_lower: &str, query_lower: &str) -> Option<i32> {
+    let mut query_chars = query_lower.chars().filter(|c| !c.is_whitespace());
+    let mut target = query_chars.next()?;
 
     let mut score: i32 = 100;
-    let mut t_idx = 0;
     let mut prev_match: Option<usize> = None;
+    let mut prev_char: Option<char> = None;
 
-    for q_ch in query_chars {
-        let mut found = None;
-        while t_idx < text_chars.len() {
-            if text_chars[t_idx] == q_ch {
-                found = Some(t_idx);
-                t_idx += 1;
-                break;
+    for (pos, ch) in text_lower.chars().enumerate() {
+        if ch == target {
+            if pos == 0 || prev_char.is_some_and(|c| !c.is_alphanumeric()) {
+                score += 35;
             }
-            t_idx += 1;
-        }
 
-        let pos = found?;
-
-        if pos == 0 || !text_chars[pos - 1].is_alphanumeric() {
-            score += 35;
-        }
-
-        if let Some(prev) = prev_match {
-            if pos == prev + 1 {
-                score += 25;
+            if let Some(prev) = prev_match {
+                if pos == prev + 1 {
+                    score += 25;
+                } else {
+                    score -= ((pos - prev - 1) as i32 * 3).min(30);
+                }
             } else {
-                score -= ((pos - prev - 1) as i32 * 3).min(30);
+                score -= (pos as i32 * 2).min(40);
             }
-        } else {
-            score -= (pos as i32 * 2).min(40);
+
+            prev_match = Some(pos);
+
+            match query_chars.next() {
+                Some(next) => target = next,
+                None => return Some(score.max(1)),
+            }
         }
 
-        prev_match = Some(pos);
+        prev_char = Some(ch);
     }
 
-    Some(score.max(1))
+    None
 }
 
 #[cfg(test)]
@@ -134,14 +120,14 @@ mod tests {
     use crate::launcher::LaunchTarget;
 
     fn make_item(name: &str, description: &str) -> LauncherItem {
-        LauncherItem {
-            name: name.to_string(),
-            description: description.to_string(),
-            target: LaunchTarget::Command {
+        LauncherItem::new(
+            name,
+            description,
+            LaunchTarget::Command {
                 program: "noop".to_string(),
                 args: Vec::new(),
             },
-        }
+        )
     }
 
     #[test]
