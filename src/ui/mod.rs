@@ -1,5 +1,7 @@
+use std::time::{Duration, Instant};
+
 use eframe::egui::text::{CCursor, CCursorRange};
-use eframe::egui::{self, Color32, Key, Margin, Pos2, RichText, Stroke, Vec2};
+use eframe::egui::{self, Color32, Key, Margin, Pos2, Rect, RichText, Stroke, Vec2};
 
 use crate::commands::{
     QuickAction, SystemCommandKind, execute_system_command, open_url, resolve_command,
@@ -19,6 +21,42 @@ const LOG_ROW_HEIGHT: f32 = 20.0;
 const TRAY_MENU_SIZE: Vec2 = Vec2::new(210.0, 128.0);
 const TRAY_MENU_ITEM_COUNT: usize = 3;
 const LOG_VIEW_SIZE: Vec2 = Vec2::new(680.0, 440.0);
+const BORDER_FLASH_DURATION: Duration = Duration::from_millis(260);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveMode {
+    Apps,
+    Win,
+    Sys,
+    Calc,
+    Web,
+}
+
+impl ActiveMode {
+    fn badge(self) -> &'static str {
+        match self {
+            Self::Apps => "[MODE: APPS]",
+            Self::Win => "[MODE: WIN]",
+            Self::Sys => "[MODE: SYS]",
+            Self::Calc => "[MODE: CALC]",
+            Self::Web => "[MODE: WEB]",
+        }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            Self::Apps => "TAB: WIN // :SYS // F5: RESCAN // ESC: HIDE",
+            Self::Win => "TAB: APPS // ENTER: SWITCH // F5: REFRESH // ESC: HIDE",
+            Self::Sys => "ENTER: EXECUTE // ESC: HIDE",
+            Self::Calc => "ENTER: COPY RESULT // ESC: HIDE",
+            Self::Web => "ENTER: OPEN BROWSER // ESC: HIDE",
+        }
+    }
+
+    fn is_highlighted(self) -> bool {
+        !matches!(self, Self::Apps)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LogFilter {
@@ -143,6 +181,8 @@ pub struct ReplikaApp {
     needs_focus: bool,
     move_cursor_to_end: bool,
     status_notice: Option<StatusNotice>,
+    border_flash_until: Option<Instant>,
+    border_flash_is_error: bool,
     system: SystemIntegration,
     theme: Theme,
     mode: UiMode,
@@ -183,6 +223,8 @@ impl ReplikaApp {
             needs_focus: false,
             move_cursor_to_end: false,
             status_notice: None,
+            border_flash_until: None,
+            border_flash_is_error: false,
             system,
             theme,
             mode: UiMode::Launcher {
@@ -202,6 +244,27 @@ impl ReplikaApp {
         } else {
             self.quick_actions.len() + self.filtered_indices.len()
         }
+    }
+
+    fn active_mode(&self) -> ActiveMode {
+        if self.window_mode_active {
+            ActiveMode::Win
+        } else if is_system_command_query(&self.query) {
+            ActiveMode::Sys
+        } else if let Some(action) = self.quick_actions.first() {
+            match action {
+                QuickAction::CopyText { .. } => ActiveMode::Calc,
+                QuickAction::OpenUrl { .. } => ActiveMode::Web,
+                QuickAction::SystemCommand { .. } => ActiveMode::Sys,
+            }
+        } else {
+            ActiveMode::Apps
+        }
+    }
+
+    fn trigger_border_flash(&mut self, is_error: bool) {
+        self.border_flash_until = Some(Instant::now() + BORDER_FLASH_DURATION);
+        self.border_flash_is_error = is_error;
     }
 
     fn refresh_theme(&mut self, ctx: &egui::Context) {
@@ -304,6 +367,7 @@ impl ReplikaApp {
                 message: format!("WINDOWS REFRESHED // {} OPEN", self.open_windows.len()),
                 is_error: false,
             });
+            self.trigger_border_flash(false);
             return;
         }
 
@@ -322,6 +386,7 @@ impl ReplikaApp {
             message: format!("INDEX RELOADED // {} ENTRIES", self.items.len()),
             is_error: false,
         });
+        self.trigger_border_flash(false);
     }
 
     fn restore_launcher_viewport(&self, ctx: &egui::Context) {
@@ -340,6 +405,7 @@ impl ReplikaApp {
         SystemIntegration::center_on_cursor_monitor(Some((phys_w, phys_h)));
         self.query.clear();
         self.status_notice = None;
+        self.border_flash_until = None;
         self.selected = 0;
         self.needs_focus = true;
         self.update_filter();
@@ -352,6 +418,7 @@ impl ReplikaApp {
         self.refresh_theme(ctx);
         self.sync_logs();
         self.log_status_message = None;
+        self.border_flash_until = None;
         self.mode = UiMode::LogView {
             filter: LogFilter::All,
             auto_scroll: true,
@@ -387,6 +454,7 @@ impl ReplikaApp {
             });
 
         if escape {
+            self.border_flash_until = None;
             self.system.hide_window(ctx);
             return;
         }
@@ -439,6 +507,7 @@ impl ReplikaApp {
         if self.window_mode_active {
             if let Some(&win_idx) = self.filtered_window_indices.get(self.selected) {
                 let win = self.open_windows[win_idx].clone();
+                self.border_flash_until = None;
                 self.system.hide_window(ctx);
                 if SystemIntegration::activate_window(win.hwnd) {
                     loggers::info("WIN", format!("Switched to window '{}'", win.title));
@@ -458,13 +527,15 @@ impl ReplikaApp {
                     ctx.copy_text(value.clone());
                     loggers::info("CMD", format!("Copied value to clipboard: {value}"));
                     self.status_notice = Some(StatusNotice {
-                        message: format!("COPIED: {value}"),
+                        message: format!("COPIED TO CLIPBOARD // {value}"),
                         is_error: false,
                     });
+                    self.trigger_border_flash(false);
                 }
                 QuickAction::OpenUrl { url, .. } => match open_url(&url) {
                     Ok(()) => {
                         loggers::info("CMD", format!("Opened URL: {url}"));
+                        self.border_flash_until = None;
                         self.system.hide_window(ctx);
                     }
                     Err(err) => {
@@ -473,6 +544,7 @@ impl ReplikaApp {
                             message: format!("Failed to open URL: {err}"),
                             is_error: true,
                         });
+                        self.trigger_border_flash(true);
                     }
                 },
                 QuickAction::SystemCommand { title, kind, .. } => {
@@ -482,6 +554,7 @@ impl ReplikaApp {
                     }
 
                     loggers::info("SYS", format!("Executing system command: {title}"));
+                    self.border_flash_until = None;
                     self.system.hide_window(ctx);
                     if let Err(err) = execute_system_command(kind) {
                         loggers::error("SYS", format!("System command failed ({title}): {err}"));
@@ -504,6 +577,7 @@ impl ReplikaApp {
                     if let Err(err) = self.history.save() {
                         loggers::warn("HIS", format!("Failed to save launch history: {err}"));
                     }
+                    self.border_flash_until = None;
                     self.system.hide_window(ctx);
                 }
                 Err(err) => {
@@ -512,6 +586,7 @@ impl ReplikaApp {
                         message: format!("Failed to launch {}: {err}", item.name),
                         is_error: true,
                     });
+                    self.trigger_border_flash(true);
                 }
             }
         }
@@ -979,41 +1054,47 @@ fn render_row(
         .stroke(row_stroke)
         .inner_margin(Margin::symmetric(10, 7));
 
-    row_frame
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                let total_w = ui.available_width();
-                let name_w = (total_w * 0.62).max(120.0);
+    let inner = row_frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            let total_w = ui.available_width();
+            let name_w = (total_w * 0.62).max(120.0);
 
-                ui.allocate_ui_with_layout(
-                    Vec2::new(name_w, 18.0),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(title).monospace().strong().color(title_color),
-                            )
-                            .truncate(),
-                        );
-                    },
-                );
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(name_w, 18.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
                     ui.add(
                         egui::Label::new(
-                            RichText::new(description)
-                                .monospace()
-                                .size(11.5)
-                                .color(theme.text_muted),
+                            RichText::new(title).monospace().strong().color(title_color),
                         )
                         .truncate(),
                     );
-                });
+                },
+            );
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(description)
+                            .monospace()
+                            .size(11.5)
+                            .color(theme.text_muted),
+                    )
+                    .truncate(),
+                );
             });
-        })
-        .response
-        .interact(egui::Sense::click())
+        });
+    });
+
+    if is_selected {
+        let rect = inner.response.rect;
+        let marker = Rect::from_min_max(rect.min, Pos2::new(rect.min.x + 2.5, rect.max.y));
+        ui.painter()
+            .rect_filled(marker, egui::CornerRadius::ZERO, theme.accent);
+    }
+
+    inner.response.interact(egui::Sense::click())
 }
 
 impl eframe::App for ReplikaApp {
@@ -1028,6 +1109,7 @@ impl eframe::App for ReplikaApp {
                     self.restore_launcher_viewport(ctx);
                     self.query.clear();
                     self.status_notice = None;
+                    self.border_flash_until = None;
                     self.selected = 0;
                     self.needs_focus = true;
                     self.update_filter();
@@ -1036,6 +1118,7 @@ impl eframe::App for ReplikaApp {
                 }
                 SystemEvent::OpenTrayMenu(phys_x, phys_y) => {
                     self.refresh_theme(ctx);
+                    self.border_flash_until = None;
                     let ppp = ctx.pixels_per_point();
                     let menu_pos = Pos2::new(
                         (phys_x / ppp - TRAY_MENU_SIZE.x).max(8.0),
@@ -1082,6 +1165,7 @@ impl eframe::App for ReplikaApp {
             if window_focused {
                 *focused_once = true;
             } else if *focused_once {
+                self.border_flash_until = None;
                 self.system.hide_window_on_blur(ctx);
                 return;
             }
@@ -1093,28 +1177,58 @@ impl eframe::App for ReplikaApp {
         }
 
         let theme = self.theme;
-        let header_label = if self.window_mode_active {
-            "REPLIKA // WIN"
-        } else if is_system_command_query(&self.query) {
-            "REPLIKA // SYS"
+        let active_mode = self.active_mode();
+        let mode_color = if active_mode.is_highlighted() {
+            theme.accent
         } else {
-            "REPLIKA // CMD"
+            theme.text_muted
+        };
+
+        let border_stroke = if let Some(until) = self.border_flash_until {
+            let now = Instant::now();
+            if now < until {
+                ctx.request_repaint_after(until.saturating_duration_since(now));
+                let flash_color = if self.border_flash_is_error {
+                    theme.status_error
+                } else {
+                    theme.accent
+                };
+                Stroke::new(1.5_f32, flash_color)
+            } else {
+                self.border_flash_until = None;
+                Stroke::new(1.0_f32, theme.border_subtle)
+            }
+        } else {
+            Stroke::new(1.0_f32, theme.border_subtle)
         };
 
         let frame = egui::Frame::new()
             .fill(theme.bg_dark)
-            .stroke(Stroke::new(1.0_f32, theme.border_subtle))
+            .stroke(border_stroke)
             .inner_margin(Margin::same(14));
 
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(header_label)
+                    RichText::new("REPLIKA // CMD")
                         .monospace()
+                        .strong()
                         .size(11.0)
                         .color(theme.accent),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(active_mode.badge())
+                            .monospace()
+                            .size(10.5)
+                            .color(mode_color),
+                    );
+                    ui.label(
+                        RichText::new("//")
+                            .monospace()
+                            .size(10.5)
+                            .color(theme.border_subtle),
+                    );
                     ui.label(
                         RichText::new(&self.count_label)
                             .monospace()
@@ -1166,7 +1280,7 @@ impl eframe::App for ReplikaApp {
                 ui.label(
                     RichText::new(&notice.message)
                         .monospace()
-                        .size(12.0)
+                        .size(11.5)
                         .color(color),
                 );
                 ui.add_space(6.0);
@@ -1174,84 +1288,102 @@ impl eframe::App for ReplikaApp {
 
             let mut clicked_idx: Option<usize> = None;
             let total_rows = self.total_results();
+            let list_height = (ui.available_height() - 22.0).max(80.0);
 
-            let mut scroll_area = egui::ScrollArea::vertical().auto_shrink([false, false]);
-            if self.scroll_to_selected && total_rows > 0 {
-                let target_y = (self.selected as f32 * (ROW_HEIGHT + 4.0) - 100.0).max(0.0);
-                scroll_area = scroll_area.vertical_scroll_offset(target_y);
-            }
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), list_height),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    let mut scroll_area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+                    if self.scroll_to_selected && total_rows > 0 {
+                        let target_y = (self.selected as f32 * (ROW_HEIGHT + 4.0) - 100.0).max(0.0);
+                        scroll_area = scroll_area.vertical_scroll_offset(target_y);
+                    }
 
-            scroll_area.show_rows(ui, ROW_HEIGHT, total_rows, |ui, row_range| {
-                if total_rows == 0 {
-                    ui.add_space(12.0);
-                    let empty_msg = if self.window_mode_active {
-                        "NO MATCHING OPEN WINDOWS"
-                    } else {
-                        "NO MATCHING ENTRIES"
-                    };
-                    ui.label(RichText::new(empty_msg).monospace().color(theme.text_muted));
-                    return;
-                }
-
-                if self.window_mode_active {
-                    for display_idx in row_range {
-                        let is_selected = display_idx == self.selected;
-                        let win_idx = self.filtered_window_indices[display_idx];
-                        let win = &self.open_windows[win_idx];
-                        let response = render_row(
-                            ui,
-                            &theme,
-                            &win.title,
-                            &win.description,
-                            is_selected,
-                            theme.text_primary,
-                        );
-                        if response.clicked() {
-                            self.selected = display_idx;
-                            clicked_idx = Some(display_idx);
+                    scroll_area.show_rows(ui, ROW_HEIGHT, total_rows, |ui, row_range| {
+                        if total_rows == 0 {
+                            ui.add_space(12.0);
+                            let empty_msg = if self.window_mode_active {
+                                "NO MATCHING OPEN WINDOWS"
+                            } else {
+                                "NO MATCHING ENTRIES"
+                            };
+                            ui.label(RichText::new(empty_msg).monospace().color(theme.text_muted));
+                            return;
                         }
-                        ui.add_space(4.0);
-                    }
-                    return;
-                }
 
-                let offset = self.quick_actions.len();
+                        if self.window_mode_active {
+                            for display_idx in row_range {
+                                let is_selected = display_idx == self.selected;
+                                let win_idx = self.filtered_window_indices[display_idx];
+                                let win = &self.open_windows[win_idx];
+                                let response = render_row(
+                                    ui,
+                                    &theme,
+                                    &win.title,
+                                    &win.description,
+                                    is_selected,
+                                    theme.text_primary,
+                                );
+                                if response.clicked() {
+                                    self.selected = display_idx;
+                                    clicked_idx = Some(display_idx);
+                                }
+                                ui.add_space(4.0);
+                            }
+                            return;
+                        }
 
-                for display_idx in row_range {
-                    let is_selected = display_idx == self.selected;
+                        let offset = self.quick_actions.len();
 
-                    let response = if let Some(action) = self.quick_actions.get(display_idx) {
-                        render_row(
-                            ui,
-                            &theme,
-                            action.title(),
-                            action.description(),
-                            is_selected,
-                            theme.accent,
-                        )
-                    } else {
-                        let item_idx = self.filtered_indices[display_idx - offset];
-                        let item = &self.items[item_idx];
-                        render_row(
-                            ui,
-                            &theme,
-                            &item.name,
-                            &item.description,
-                            is_selected,
-                            theme.text_primary,
-                        )
-                    };
+                        for display_idx in row_range {
+                            let is_selected = display_idx == self.selected;
 
-                    if response.clicked() {
-                        self.selected = display_idx;
-                        clicked_idx = Some(display_idx);
-                    }
+                            let response = if let Some(action) = self.quick_actions.get(display_idx)
+                            {
+                                render_row(
+                                    ui,
+                                    &theme,
+                                    action.title(),
+                                    action.description(),
+                                    is_selected,
+                                    theme.accent,
+                                )
+                            } else {
+                                let item_idx = self.filtered_indices[display_idx - offset];
+                                let item = &self.items[item_idx];
+                                render_row(
+                                    ui,
+                                    &theme,
+                                    &item.name,
+                                    &item.description,
+                                    is_selected,
+                                    theme.text_primary,
+                                )
+                            };
 
-                    ui.add_space(4.0);
-                }
-            });
+                            if response.clicked() {
+                                self.selected = display_idx;
+                                clicked_idx = Some(display_idx);
+                            }
+
+                            ui.add_space(4.0);
+                        }
+                    });
+                },
+            );
 
             self.scroll_to_selected = false;
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(active_mode.hint())
+                        .monospace()
+                        .size(10.0)
+                        .color(theme.text_muted),
+                );
+            });
 
             if clicked_idx.is_some() {
                 self.execute_selected(ctx);
@@ -1284,6 +1416,21 @@ mod tests {
         assert_eq!(parse_window_switcher_query("W code"), Some("code"));
         assert_eq!(parse_window_switcher_query("word"), None);
         assert_eq!(parse_window_switcher_query(""), None);
+    }
+
+    #[test]
+    fn active_mode_badges_match_expected_states() {
+        assert_eq!(ActiveMode::Apps.badge(), "[MODE: APPS]");
+        assert_eq!(ActiveMode::Win.badge(), "[MODE: WIN]");
+        assert_eq!(ActiveMode::Sys.badge(), "[MODE: SYS]");
+        assert_eq!(ActiveMode::Calc.badge(), "[MODE: CALC]");
+        assert_eq!(ActiveMode::Web.badge(), "[MODE: WEB]");
+
+        assert!(!ActiveMode::Apps.is_highlighted());
+        assert!(ActiveMode::Win.is_highlighted());
+        assert!(ActiveMode::Sys.is_highlighted());
+        assert!(ActiveMode::Calc.is_highlighted());
+        assert!(ActiveMode::Web.is_highlighted());
     }
 
     #[test]
