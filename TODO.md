@@ -29,3 +29,18 @@
 - [ ] - [x] **Lightweight config file (`%APPDATA%\replika\config`)**: Zero-dependency `key = value` parser supporting custom global hotkeys, extra indexed folders (`extra_dir` / `extra_dirs` with `%ENV%` expansion), custom web search prefixes (`web.<prefix>`), and live reload via `F5` / `:reload` (plus `:config` to open the file).
 
 ## TODO
+## TODO
+
+- [ ] **Calculator & Quick-Action Polish**:
+  - Support percentages (`200 + 15%`), hex/binary conversions (`0xff to dec`, `42 to hex`), and common unit conversions (`10 km to mi`, `72 f to c`).
+  - Auto-copy result on `Enter` and dismiss immediately (with a secondary shortcut like `Shift+Enter` to copy without closing).
+- [ ] **Clipboard History Mode (`c ` or `cb ` prefix)**:
+  - Lightweight in-memory ring buffer (e.g. last 15–20 text entries) listened to on demand via Win32 `AddClipboardFormatListener` (zero polling, 0% idle CPU) to paste or re-copy recent snippets.
+- [ ] **PATH Executables & Custom Aliases**:
+  - Optional indexing of `.exe` binaries in `PATH` (behind a config flag `index_path = true`) and user-defined command aliases in `%APPDATA%\replika\config` (e.g. `alias.term = wt.exe`).
+- [ ] **Window Switcher Quick Actions**:
+  - Close the selected window directly from `w ` mode via `Ctrl+W` or `Delete` (`PostMessageW(hwnd, WM_CLOSE, 0, 0)`).
+- [ ] **Frecency Decay & Pinning**:
+  - Time-based decay on `history.tsv` entries so recently used apps surface faster, plus `Ctrl+P` to pin favorite entries at the top.
+- [ ] **Single-Instance Guard**:
+  - Named Win32 mutex (`CreateMutexW`) at startup so launching `replika.exe` a second time signals the existing instance to open instead of spawning a duplicate tray process.
