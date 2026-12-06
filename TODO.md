@@ -2,12 +2,6 @@
 
 Focus: keep REPLIKA blazing-fast, minimal in RAM/binary size, zero-CPU in idle, and sharp in keyboard ergonomics.
 
-## Next Up (v0.2.x)
-
-- [ ] **Clipboard History Mode (`c ` / `cb `)**:
-  - Lightweight in-memory ring buffer (last 15–20 text entries) using `AddClipboardFormatListener` (event-driven, 0% CPU in idle).
-  - Fuzzy search + `Enter` to paste/copy selected entry.
-
 ## Completed
 
 - [x] **Sub-millisecond Fuzzy Search & Launch History**: subsequence/initials matching with frecency persistence (`history.tsv`).
@@ -23,7 +17,7 @@ Focus: keep REPLIKA blazing-fast, minimal in RAM/binary size, zero-CPU in idle, 
   - Enumerate visible top-level Windows (`EnumWindows` + `GetWindowTextW` + process name) on demand when triggered.
   - Fuzzy-filter open windows and jump to them via `SetForegroundWindow` / `ShowWindow(SW_RESTORE)` on `Enter`.
 - [x] **UI Micro-Polish (Keep It Brutalist & Fast)**:
-  - Subtle mode badge in header (`[MODE: APPS]`, `[MODE: WIN]`, `[MODE: SYS]`, `[MODE: CALC]`, `[MODE: WEB]`).
+  - Subtle mode badge in header (`[MODE: APPS]`, `[MODE: WIN]`, `[MODE: CLIP]`, `[MODE: SYS]`, `[MODE: CALC]`, `[MODE: WEB]`).
   - Dynamic footer hint that adapts to the active mode.
   - Crisp 2px accent selection marker + subtle border flash on copy/reload feedback (zero continuous animation cost).
 - [x] **Lightweight Config File (`%APPDATA%\replika\config`)**:
@@ -45,3 +39,30 @@ Focus: keep REPLIKA blazing-fast, minimal in RAM/binary size, zero-CPU in idle, 
   - Detect and launch apps installed via the Microsoft Store.
 - [x] **Window Switcher Quick Actions**:
   - Allow closing a selected window directly from `w ` mode with `Ctrl+W` or `Delete` (`PostMessageW(..., WM_CLOSE, 0, 0)`).
+- [x] **Clipboard History Mode (`c ` / `cb `)**:
+  - Lightweight in-memory ring buffer (last 15–20 text entries) using `AddClipboardFormatListener` (event-driven, 0% CPU in idle).
+  - Fuzzy search + `Enter` to paste/copy selected entry.
+
+## TODO — Next Release
+
+- [ ] **Reveal File Location (`Ctrl+Shift+Enter`)**:
+  - Resolve `.lnk` shortcut targets on demand (via `IShellLinkW`) or locate `.exe` paths and open File Explorer with the file highlighted (`explorer.exe /select,"path"`).
+- [ ] **Force Kill Process in Window Switcher (`Ctrl+K` / `Ctrl+Shift+Delete` in `w ` mode)**:
+  - Terminate unresponsive windows immediately via `GetWindowThreadProcessId` + `OpenProcess(PROCESS_TERMINATE)` + `TerminateProcess`.
+- [ ] **Quick Item Inspection (`Alt+Enter` / `Ctrl+I`)**:
+  - Display a compact status/overlay readout for the selected entry (resolved executable path, launch arguments, PID in `w ` mode, or frecency launch count).
+- [ ] **Numeric Quick Launch (`Alt+1` .. `Alt+9`)**:
+  - Show subtle `1..9` index markers on top visible rows and launch the corresponding entry directly via `Alt+<number>`.
+- [ ] **System Uptime Command (`:uptime`)**:
+  - Add `:uptime` to `:` system commands using `GetTickCount64` to display and copy current system uptime.
+
+## Possible Features & Future Releases
+
+- [ ] **Always-on-Top Window Toggle (`Ctrl+T` in `w ` mode)**:
+  - Pin or unpin the selected window above other windows via `SetWindowPos` (`HWND_TOPMOST` / `HWND_NOTOPMOST`).
+- [ ] **Reset Frecency Entry (`Shift+Delete`)**:
+  - Remove or reset a selected item's launch score in `history.tsv` directly from the results list.
+- [ ] **Custom Config & Theme DSL**:
+  - Design a zero-dependency custom configuration and theming language for palettes, layout rules, and behavior overrides.
+- [ ] **Lightweight Plugin System** *(depends on Custom Config & Theme DSL)*:
+  - Script/subprocess mode (`stdout` protocol) configured via the custom DSL to extend REPLIKA with external modes on demand.

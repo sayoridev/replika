@@ -1,8 +1,9 @@
+use std::collections::VecDeque;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -46,6 +47,10 @@ const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const AUTOSTART_VALUE_NAME: &str = "REPLIKA";
 const INSTANCE_MUTEX_NAME: &str = "Local\\REPLIKA_SINGLE_INSTANCE_MUTEX";
 const WM_REPLIKA_WAKE: u32 = WM_APP + 0x42;
+const WM_CLIPBOARDUPDATE: u32 = 0x031D;
+const CF_UNICODETEXT: u32 = 13;
+const MAX_CLIPBOARD_ENTRIES: usize = 20;
+const MAX_CLIPBOARD_CHARS: usize = 8192;
 
 type RawWndProc = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
 
@@ -60,6 +65,8 @@ static ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
 static WAKE_STATE: OnceLock<WakeState> = OnceLock::new();
 static PROCESS_START: OnceLock<Instant> = OnceLock::new();
 static LAST_BLUR_HIDE_MS: AtomicU64 = AtomicU64::new(u64::MAX);
+static CLIPBOARD_HISTORY: OnceLock<Mutex<VecDeque<ClipboardEntry>>> = OnceLock::new();
+static CLIPBOARD_REVISION: AtomicU64 = AtomicU64::new(0);
 
 unsafe extern "system" {
     fn CreateMutexW(
@@ -67,6 +74,52 @@ unsafe extern "system" {
         b_initial_owner: BOOL,
         lp_name: *const u16,
     ) -> HANDLE;
+    fn AddClipboardFormatListener(hwnd: HWND) -> BOOL;
+    fn OpenClipboard(h_wnd_new_owner: HWND) -> BOOL;
+    fn CloseClipboard() -> BOOL;
+    fn IsClipboardFormatAvailable(format: u32) -> BOOL;
+    fn GetClipboardData(u_format: u32) -> HANDLE;
+    fn GlobalLock(h_mem: HANDLE) -> *mut std::ffi::c_void;
+    fn GlobalUnlock(h_mem: HANDLE) -> BOOL;
+    fn GlobalSize(h_mem: HANDLE) -> usize;
+}
+
+fn clipboard_store() -> &'static Mutex<VecDeque<ClipboardEntry>> {
+    CLIPBOARD_HISTORY.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_CLIPBOARD_ENTRIES)))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardEntry {
+    pub text: String,
+    pub preview: String,
+    pub preview_lower: String,
+    pub text_lower: String,
+    pub description: String,
+}
+
+impl ClipboardEntry {
+    pub fn from_text(text: String) -> Self {
+        let char_count = text.chars().count();
+        let line_count = text.lines().count().max(1);
+        let preview = build_clipboard_preview(&text);
+        let preview_lower = preview.to_lowercase();
+        let text_lower = text.to_lowercase();
+        let description = if line_count > 1 {
+            format!("CLIP · {line_count} lines · {char_count} chars")
+        } else if char_count == 1 {
+            "CLIP · 1 char".to_string()
+        } else {
+            format!("CLIP · {char_count} chars")
+        };
+
+        Self {
+            text,
+            preview,
+            preview_lower,
+            text_lower,
+            description,
+        }
+    }
 }
 
 pub struct SingleInstanceGuard {
@@ -163,6 +216,7 @@ impl SystemIntegration {
             tx: tx.clone(),
         });
         install_wake_subclass();
+        capture_current_clipboard();
 
         let (hotkey_manager, active_hotkey, hotkey_label) = setup_hotkey(
             ctx.clone(),
@@ -334,6 +388,33 @@ impl SystemIntegration {
         self.rx.try_recv().ok()
     }
 
+    #[inline]
+    pub fn clipboard_revision() -> u64 {
+        CLIPBOARD_REVISION.load(Ordering::Acquire)
+    }
+
+    pub fn clipboard_history() -> Vec<ClipboardEntry> {
+        let store = clipboard_store();
+        match store.lock() {
+            Ok(guard) => guard.iter().cloned().collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    pub fn remove_clipboard_entry(text: &str) -> bool {
+        let store = clipboard_store();
+        let Ok(mut guard) = store.lock() else {
+            return false;
+        };
+        if let Some(pos) = guard.iter().position(|e| e.text == text) {
+            guard.remove(pos);
+            CLIPBOARD_REVISION.fetch_add(1, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn hide_window(&self, ctx: &egui::Context) {
         self.visible.store(false, Ordering::Release);
         set_native_visibility(false);
@@ -501,6 +582,12 @@ fn install_wake_subclass() {
             SetWindowLongPtrW(hwnd, GWLP_WNDPROC, target);
         }
     }
+
+    if unsafe { AddClipboardFormatListener(hwnd) } != 0 {
+        loggers::info("SYS", "Clipboard format listener registered");
+    } else {
+        loggers::warn("SYS", "Failed to register clipboard format listener");
+    }
 }
 
 unsafe extern "system" fn wake_wnd_proc(
@@ -520,6 +607,11 @@ unsafe extern "system" fn wake_wnd_proc(
         return 0;
     }
 
+    if msg == WM_CLIPBOARDUPDATE {
+        capture_current_clipboard();
+        return 0;
+    }
+
     let orig = ORIG_WNDPROC.load(Ordering::Acquire);
     if orig != 0 {
         let proc: RawWndProc = unsafe { std::mem::transmute(orig) };
@@ -527,6 +619,112 @@ unsafe extern "system" fn wake_wnd_proc(
     } else {
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
+}
+
+fn capture_current_clipboard() {
+    let Some(text) = read_clipboard_unicode_text() else {
+        return;
+    };
+
+    let store = clipboard_store();
+    if let Ok(mut guard) = store.lock()
+        && push_clipboard_text(&mut guard, text)
+    {
+        CLIPBOARD_REVISION.fetch_add(1, Ordering::Release);
+    }
+}
+
+fn push_clipboard_text(buf: &mut VecDeque<ClipboardEntry>, text: String) -> bool {
+    if text.trim().is_empty() {
+        return false;
+    }
+    if let Some(pos) = buf.iter().position(|e| e.text == text) {
+        if pos == 0 {
+            return false;
+        }
+        buf.remove(pos);
+    }
+    if buf.len() >= MAX_CLIPBOARD_ENTRIES {
+        buf.pop_back();
+    }
+    buf.push_front(ClipboardEntry::from_text(text));
+    true
+}
+
+fn build_clipboard_preview(text: &str) -> String {
+    let mut out = String::with_capacity(text.len().min(160));
+    let mut last_was_space = true;
+    let mut count = 0usize;
+
+    for ch in text.chars() {
+        if count >= 160 {
+            out.push_str("...");
+            break;
+        }
+        if ch.is_whitespace() {
+            if !last_was_space {
+                out.push(' ');
+                last_was_space = true;
+                count += 1;
+            }
+        } else {
+            out.push(ch);
+            last_was_space = false;
+            count += 1;
+        }
+    }
+
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn read_clipboard_unicode_text() -> Option<String> {
+    if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) } == 0 {
+        return None;
+    }
+
+    let mut opened = false;
+    for _ in 0..3 {
+        if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
+            opened = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    if !opened {
+        return None;
+    }
+
+    let result = unsafe {
+        let handle = GetClipboardData(CF_UNICODETEXT);
+        if handle.is_null() {
+            None
+        } else {
+            let byte_size = GlobalSize(handle);
+            let ptr = GlobalLock(handle).cast::<u16>();
+            if ptr.is_null() || byte_size < 2 {
+                if !ptr.is_null() {
+                    GlobalUnlock(handle);
+                }
+                None
+            } else {
+                let max_u16 = (byte_size / 2).min(MAX_CLIPBOARD_CHARS + 1);
+                let slice = std::slice::from_raw_parts(ptr, max_u16);
+                let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+                let text = String::from_utf16_lossy(&slice[..len]);
+                GlobalUnlock(handle);
+                Some(text)
+            }
+        }
+    };
+
+    unsafe {
+        CloseClipboard();
+    }
+
+    result.filter(|s| !s.trim().is_empty())
 }
 
 fn encode_wide(s: &str) -> Vec<u16> {
@@ -941,5 +1139,32 @@ mod tests {
             format_autostart_command(path),
             r#""C:\Program Files\REPLIKA\replika.exe""#
         );
+    }
+
+    #[test]
+    fn clipboard_ring_buffer_deduplicates_and_caps_capacity() {
+        let mut buf = VecDeque::new();
+        for i in 0..25 {
+            assert!(push_clipboard_text(&mut buf, format!("item-{i}")));
+        }
+        assert_eq!(buf.len(), MAX_CLIPBOARD_ENTRIES);
+        assert_eq!(buf[0].text, "item-24");
+
+        // Re-inserting an existing item promotes it to index 0 without growing
+        assert!(push_clipboard_text(&mut buf, "item-10".to_string()));
+        assert_eq!(buf.len(), MAX_CLIPBOARD_ENTRIES);
+        assert_eq!(buf[0].text, "item-10");
+
+        // Re-inserting the current head is a no-op
+        assert!(!push_clipboard_text(&mut buf, "item-10".to_string()));
+    }
+
+    #[test]
+    fn clipboard_entry_collapses_multiline_preview_and_preserves_raw_text() {
+        let entry =
+            ClipboardEntry::from_text("  fn main() {\n    println!(\"hi\");\n  }".to_string());
+        assert_eq!(entry.preview, "fn main() { println!(\"hi\"); }");
+        assert_eq!(entry.description, "CLIP · 3 lines · 37 chars");
+        assert!(entry.text.contains('\n'));
     }
 }

@@ -13,7 +13,7 @@ use crate::indexer::load_items_with_config;
 use crate::launcher::{LauncherItem, launch_item, launch_item_elevated};
 use crate::loggers::{self, LogEntry, LogLevel};
 use crate::search::rank_items;
-use crate::system::{SystemEvent, SystemIntegration, WindowEntry};
+use crate::system::{ClipboardEntry, SystemEvent, SystemIntegration, WindowEntry};
 use crate::theme::Theme;
 
 const PAGE_STEP: usize = 5;
@@ -23,11 +23,13 @@ const TRAY_MENU_SIZE: Vec2 = Vec2::new(210.0, 158.0);
 const TRAY_MENU_ITEM_COUNT: usize = 4;
 const LOG_VIEW_SIZE: Vec2 = Vec2::new(680.0, 440.0);
 const BORDER_FLASH_DURATION: Duration = Duration::from_millis(260);
+const MAX_CLIPBOARD_DISPLAY_BONUS: i32 = 40;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveMode {
     Apps,
     Win,
+    Clip,
     Sys,
     Calc,
     Web,
@@ -38,6 +40,7 @@ impl ActiveMode {
         match self {
             Self::Apps => "[MODE: APPS]",
             Self::Win => "[MODE: WIN]",
+            Self::Clip => "[MODE: CLIP]",
             Self::Sys => "[MODE: SYS]",
             Self::Calc => "[MODE: CALC]",
             Self::Web => "[MODE: WEB]",
@@ -46,9 +49,12 @@ impl ActiveMode {
 
     fn hint(self) -> &'static str {
         match self {
-            Self::Apps => "TAB: WIN // CTRL+P: PIN // CTRL+ENTER: ADMIN // :SYS // ESC: HIDE",
+            Self::Apps => "TAB: WIN // 'c ' CLIP // CTRL+P: PIN // CTRL+ENTER: ADMIN // ESC: HIDE",
             Self::Win => {
                 "TAB: APPS // ENTER: SWITCH // CTRL+W / DEL: CLOSE // F5: REFRESH // ESC: HIDE"
+            }
+            Self::Clip => {
+                "ENTER: COPY & HIDE // SHIFT+ENTER: COPY & KEEP // DEL: REMOVE // ESC: HIDE"
             }
             Self::Sys => "ENTER: EXECUTE // ESC: HIDE",
             Self::Calc => "ENTER: COPY & HIDE // SHIFT+ENTER: COPY & KEEP // ESC: HIDE",
@@ -102,6 +108,18 @@ fn parse_window_switcher_query(query: &str) -> Option<&str> {
     trimmed
         .strip_prefix("w ")
         .or_else(|| trimmed.strip_prefix("W "))
+        .map(str::trim)
+}
+
+fn parse_clipboard_query(query: &str) -> Option<&str> {
+    let trimmed = query.trim_start();
+    trimmed
+        .strip_prefix("cb ")
+        .or_else(|| trimmed.strip_prefix("CB "))
+        .or_else(|| trimmed.strip_prefix("Cb "))
+        .or_else(|| trimmed.strip_prefix("cB "))
+        .or_else(|| trimmed.strip_prefix("c "))
+        .or_else(|| trimmed.strip_prefix("C "))
         .map(str::trim)
 }
 
@@ -162,6 +180,71 @@ fn rank_windows(windows: &[WindowEntry], filter: &str) -> Vec<usize> {
     scored.into_iter().map(|(_, idx)| idx).collect()
 }
 
+fn fuzzy_subsequence_score(haystack: &str, needle: &str) -> Option<i32> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+
+    let mut score = 0i32;
+    let mut consecutive = 0i32;
+    let mut prev_was_boundary = true;
+    let mut needle_chars = needle.chars();
+    let mut current_target = needle_chars.next()?;
+
+    for (idx, ch) in haystack.chars().enumerate() {
+        if ch == current_target {
+            score += 20 + consecutive * 12;
+            if prev_was_boundary {
+                score += 18;
+            }
+            if idx == 0 {
+                score += 25;
+            }
+            consecutive += 1;
+            match needle_chars.next() {
+                Some(next_ch) => current_target = next_ch,
+                None => return Some(score - (haystack.len() as i32).min(120) / 4),
+            }
+        } else {
+            consecutive = 0;
+        }
+        prev_was_boundary = !ch.is_alphanumeric();
+    }
+
+    None
+}
+
+fn rank_clipboard_entries(entries: &[ClipboardEntry], filter: &str) -> Vec<usize> {
+    if filter.is_empty() {
+        return (0..entries.len()).collect();
+    }
+
+    let needle = filter.to_lowercase();
+    let mut scored: Vec<(i32, usize)> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, entry)| {
+            let recency_bonus = (MAX_CLIPBOARD_DISPLAY_BONUS - idx as i32).max(0);
+            if entry.text_lower == needle {
+                Some((2000 + recency_bonus, idx))
+            } else if entry.preview_lower.starts_with(&needle) {
+                Some((1500 + recency_bonus, idx))
+            } else if let Some(pos) = entry.text_lower.find(&needle) {
+                Some((1100 - (pos as i32).min(300) + recency_bonus, idx))
+            } else {
+                fuzzy_subsequence_score(&entry.text_lower, &needle)
+                    .map(|s| (400 + s + recency_bonus, idx))
+            }
+        })
+        .collect();
+
+    scored.sort_by(|(score_a, idx_a), (score_b, idx_b)| {
+        score_b.cmp(score_a).then_with(|| idx_a.cmp(idx_b))
+    });
+
+    scored.into_iter().map(|(_, idx)| idx).collect()
+}
+
 fn tray_menu_next_index(current: usize, delta: isize, count: usize) -> usize {
     if count == 0 {
         return 0;
@@ -179,6 +262,10 @@ pub struct ReplikaApp {
     open_windows: Vec<WindowEntry>,
     filtered_window_indices: Vec<usize>,
     window_mode_active: bool,
+    clipboard_entries: Vec<ClipboardEntry>,
+    filtered_clipboard_indices: Vec<usize>,
+    clipboard_mode_active: bool,
+    clipboard_revision: u64,
     count_label: String,
     selected: usize,
     scroll_to_selected: bool,
@@ -214,6 +301,7 @@ impl ReplikaApp {
         let autostart_enabled = SystemIntegration::is_autostart_enabled();
         let system =
             SystemIntegration::init(&cc.egui_ctx, theme.accent_rgb(), config.hotkey.clone());
+        let clipboard_revision = SystemIntegration::clipboard_revision();
         let (log_revision, cached_logs) = loggers::snapshot();
 
         Self {
@@ -226,6 +314,10 @@ impl ReplikaApp {
             open_windows: Vec::new(),
             filtered_window_indices: Vec::new(),
             window_mode_active: false,
+            clipboard_entries: Vec::new(),
+            filtered_clipboard_indices: Vec::new(),
+            clipboard_mode_active: false,
+            clipboard_revision,
             count_label,
             selected: 0,
             scroll_to_selected: false,
@@ -251,6 +343,8 @@ impl ReplikaApp {
     fn total_results(&self) -> usize {
         if self.window_mode_active {
             self.filtered_window_indices.len()
+        } else if self.clipboard_mode_active {
+            self.filtered_clipboard_indices.len()
         } else {
             self.quick_actions.len() + self.filtered_indices.len()
         }
@@ -259,6 +353,8 @@ impl ReplikaApp {
     fn active_mode(&self) -> ActiveMode {
         if self.window_mode_active {
             ActiveMode::Win
+        } else if self.clipboard_mode_active {
+            ActiveMode::Clip
         } else if is_system_command_query(&self.query) {
             ActiveMode::Sys
         } else if let Some(action) = self.quick_actions.first() {
@@ -323,6 +419,9 @@ impl ReplikaApp {
                 self.open_windows = SystemIntegration::enumerate_open_windows();
                 self.window_mode_active = true;
             }
+            self.clipboard_mode_active = false;
+            self.clipboard_entries.clear();
+            self.filtered_clipboard_indices.clear();
             self.quick_actions.clear();
             self.filtered_indices.clear();
             self.filtered_window_indices = rank_windows(&self.open_windows, win_filter);
@@ -341,6 +440,34 @@ impl ReplikaApp {
             self.window_mode_active = false;
             self.open_windows.clear();
             self.filtered_window_indices.clear();
+        }
+
+        if let Some(clip_filter) = parse_clipboard_query(&self.query) {
+            let latest_rev = SystemIntegration::clipboard_revision();
+            if !self.clipboard_mode_active || self.clipboard_revision != latest_rev {
+                self.clipboard_entries = SystemIntegration::clipboard_history();
+                self.clipboard_revision = latest_rev;
+                self.clipboard_mode_active = true;
+            }
+            self.quick_actions.clear();
+            self.filtered_indices.clear();
+            self.filtered_clipboard_indices =
+                rank_clipboard_entries(&self.clipboard_entries, clip_filter);
+            let total = self.filtered_clipboard_indices.len();
+            self.count_label = format!("{} / {}", total, self.clipboard_entries.len());
+            if total == 0 {
+                self.selected = 0;
+            } else if self.selected >= total {
+                self.selected = total - 1;
+            }
+            self.scroll_to_selected = true;
+            return;
+        }
+
+        if self.clipboard_mode_active {
+            self.clipboard_mode_active = false;
+            self.clipboard_entries.clear();
+            self.filtered_clipboard_indices.clear();
         }
 
         if is_system_command_query(&self.query) {
@@ -374,6 +501,12 @@ impl ReplikaApp {
     fn toggle_window_switcher(&mut self) {
         if let Some(rest) = parse_window_switcher_query(&self.query) {
             self.query = rest.to_string();
+        } else if let Some(rest) = parse_clipboard_query(&self.query) {
+            self.query = if rest.is_empty() {
+                "w ".to_string()
+            } else {
+                format!("w {rest}")
+            };
         } else {
             let trimmed = self.query.trim();
             self.query = if trimmed.is_empty() {
@@ -423,8 +556,33 @@ impl ReplikaApp {
         }
     }
 
+    fn delete_selected_clipboard_entry(&mut self) {
+        if !self.clipboard_mode_active {
+            return;
+        }
+
+        let Some(&clip_idx) = self.filtered_clipboard_indices.get(self.selected) else {
+            return;
+        };
+
+        let entry = self.clipboard_entries[clip_idx].clone();
+        if SystemIntegration::remove_clipboard_entry(&entry.text) {
+            self.clipboard_entries.remove(clip_idx);
+            self.clipboard_revision = SystemIntegration::clipboard_revision();
+            self.update_filter();
+            self.status_notice = Some(StatusNotice {
+                message: format!("REMOVED CLIP ENTRY // {}", entry.preview),
+                is_error: false,
+            });
+            self.trigger_border_flash(false);
+        }
+    }
+
     fn toggle_pin_selected(&mut self) {
-        if self.window_mode_active || is_system_command_query(&self.query) {
+        if self.window_mode_active
+            || self.clipboard_mode_active
+            || is_system_command_query(&self.query)
+        {
             return;
         }
 
@@ -477,6 +635,21 @@ impl ReplikaApp {
             self.update_filter();
             self.status_notice = Some(StatusNotice {
                 message: format!("WINDOWS REFRESHED // {} OPEN", self.open_windows.len()),
+                is_error: false,
+            });
+            self.trigger_border_flash(false);
+            return;
+        }
+
+        if self.clipboard_mode_active {
+            self.clipboard_entries = SystemIntegration::clipboard_history();
+            self.clipboard_revision = SystemIntegration::clipboard_revision();
+            self.update_filter();
+            self.status_notice = Some(StatusNotice {
+                message: format!(
+                    "CLIPBOARD REFRESHED // {} ENTRIES",
+                    self.clipboard_entries.len()
+                ),
                 is_error: false,
             });
             self.trigger_border_flash(false);
@@ -550,6 +723,8 @@ impl ReplikaApp {
     fn handle_keyboard(&mut self, ctx: &egui::Context) {
         let has_selected_window =
             self.window_mode_active && !self.filtered_window_indices.is_empty();
+        let has_selected_clip =
+            self.clipboard_mode_active && !self.filtered_clipboard_indices.is_empty();
 
         let (
             escape,
@@ -557,6 +732,7 @@ impl ReplikaApp {
             f5,
             pin_toggle,
             close_window,
+            delete_clip,
             enter,
             elevated,
             keep_open,
@@ -575,6 +751,8 @@ impl ReplikaApp {
             let close_win_pressed = has_selected_window
                 && (i.consume_key(egui::Modifiers::CTRL, Key::W)
                     || i.consume_key(egui::Modifiers::NONE, Key::Delete));
+            let del_clip_pressed =
+                has_selected_clip && i.consume_key(egui::Modifiers::NONE, Key::Delete);
             let enter_pressed = i.key_pressed(Key::Enter);
             (
                 i.key_pressed(Key::Escape),
@@ -582,6 +760,7 @@ impl ReplikaApp {
                 i.key_pressed(Key::F5),
                 pin_pressed,
                 close_win_pressed,
+                del_clip_pressed,
                 enter_pressed,
                 enter_pressed && ctrl,
                 enter_pressed && shift,
@@ -617,6 +796,11 @@ impl ReplikaApp {
 
         if close_window {
             self.close_selected_window();
+            return;
+        }
+
+        if delete_clip {
+            self.delete_selected_clipboard_entry();
             return;
         }
 
@@ -667,6 +851,29 @@ impl ReplikaApp {
                         "WIN",
                         format!("Window no longer available: '{}'", win.title),
                     );
+                }
+            }
+            return;
+        }
+
+        if self.clipboard_mode_active {
+            if let Some(&clip_idx) = self.filtered_clipboard_indices.get(self.selected) {
+                let entry = self.clipboard_entries[clip_idx].clone();
+                ctx.copy_text(entry.text);
+                if keep_open {
+                    loggers::info(
+                        "CLP",
+                        format!("Copied clipboard entry (kept open): {}", entry.preview),
+                    );
+                    self.status_notice = Some(StatusNotice {
+                        message: format!("COPIED TO CLIPBOARD // {}", entry.preview),
+                        is_error: false,
+                    });
+                    self.trigger_border_flash(false);
+                } else {
+                    loggers::info("CLP", format!("Copied clipboard entry: {}", entry.preview));
+                    self.border_flash_until = None;
+                    self.system.hide_window(ctx);
                 }
             }
             return;
@@ -1347,6 +1554,12 @@ impl eframe::App for ReplikaApp {
             return;
         }
 
+        if self.clipboard_mode_active
+            && SystemIntegration::clipboard_revision() != self.clipboard_revision
+        {
+            self.update_filter();
+        }
+
         let (window_focused, typed_text) = ctx.input(|i| {
             if let Some(inner) = i.viewport().inner_rect {
                 self.launcher_size = inner.size();
@@ -1439,7 +1652,7 @@ impl eframe::App for ReplikaApp {
             let input_response = ui.add_sized(
                 Vec2::new(ui.available_width(), 34.0),
                 egui::TextEdit::singleline(&mut self.query)
-                    .hint_text("Apps, 'w '/Tab, :cmd, math/units/hex, g/gh/yt...")
+                    .hint_text("Apps, 'w '/Tab, 'c ' clip, :cmd, math/units, g/gh/yt...")
                     .font(egui::TextStyle::Monospace)
                     .margin(Margin::symmetric(10, 8)),
             );
@@ -1501,6 +1714,8 @@ impl eframe::App for ReplikaApp {
                             ui.add_space(12.0);
                             let empty_msg = if self.window_mode_active {
                                 "NO MATCHING OPEN WINDOWS"
+                            } else if self.clipboard_mode_active {
+                                "NO MATCHING CLIPBOARD ENTRIES"
                             } else {
                                 "NO MATCHING ENTRIES"
                             };
@@ -1518,6 +1733,29 @@ impl eframe::App for ReplikaApp {
                                     &theme,
                                     &win.title,
                                     &win.description,
+                                    is_selected,
+                                    false,
+                                    theme.text_primary,
+                                );
+                                if response.clicked() {
+                                    self.selected = display_idx;
+                                    clicked_idx = Some(display_idx);
+                                }
+                                ui.add_space(4.0);
+                            }
+                            return;
+                        }
+
+                        if self.clipboard_mode_active {
+                            for display_idx in row_range {
+                                let is_selected = display_idx == self.selected;
+                                let clip_idx = self.filtered_clipboard_indices[display_idx];
+                                let entry = &self.clipboard_entries[clip_idx];
+                                let response = render_row(
+                                    ui,
+                                    &theme,
+                                    &entry.preview,
+                                    &entry.description,
                                     is_selected,
                                     false,
                                     theme.text_primary,
@@ -1620,22 +1858,48 @@ mod tests {
     }
 
     #[test]
+    fn parses_clipboard_history_prefix() {
+        assert_eq!(parse_clipboard_query("c "), Some(""));
+        assert_eq!(parse_clipboard_query("C cargo"), Some("cargo"));
+        assert_eq!(parse_clipboard_query("cb "), Some(""));
+        assert_eq!(parse_clipboard_query("CB token"), Some("token"));
+        assert_eq!(parse_clipboard_query("calc"), None);
+        assert_eq!(parse_clipboard_query(""), None);
+    }
+
+    #[test]
     fn active_mode_badges_match_expected_states() {
         assert_eq!(ActiveMode::Apps.badge(), "[MODE: APPS]");
         assert_eq!(ActiveMode::Win.badge(), "[MODE: WIN]");
+        assert_eq!(ActiveMode::Clip.badge(), "[MODE: CLIP]");
         assert_eq!(ActiveMode::Sys.badge(), "[MODE: SYS]");
         assert_eq!(ActiveMode::Calc.badge(), "[MODE: CALC]");
         assert_eq!(ActiveMode::Web.badge(), "[MODE: WEB]");
 
         assert!(!ActiveMode::Apps.is_highlighted());
         assert!(ActiveMode::Win.is_highlighted());
+        assert!(ActiveMode::Clip.is_highlighted());
         assert!(ActiveMode::Sys.is_highlighted());
         assert!(ActiveMode::Calc.is_highlighted());
         assert!(ActiveMode::Web.is_highlighted());
 
         assert!(ActiveMode::Apps.hint().contains("CTRL+P: PIN"));
         assert!(ActiveMode::Win.hint().contains("CTRL+W"));
+        assert!(ActiveMode::Clip.hint().contains("SHIFT+ENTER"));
         assert!(ActiveMode::Calc.hint().contains("SHIFT+ENTER"));
+    }
+
+    #[test]
+    fn ranks_clipboard_entries_by_recency_substring_and_fuzzy() {
+        let entries = vec![
+            ClipboardEntry::from_text("cargo test --release".to_string()),
+            ClipboardEntry::from_text("https://github.com/rust-lang/rust".to_string()),
+            ClipboardEntry::from_text("fn main() {}".to_string()),
+        ];
+
+        assert_eq!(rank_clipboard_entries(&entries, ""), vec![0, 1, 2]);
+        assert_eq!(rank_clipboard_entries(&entries, "github"), vec![1]);
+        assert_eq!(rank_clipboard_entries(&entries, "fmain"), vec![2]);
     }
 
     #[test]
