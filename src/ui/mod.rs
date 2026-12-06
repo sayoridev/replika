@@ -46,7 +46,7 @@ impl ActiveMode {
 
     fn hint(self) -> &'static str {
         match self {
-            Self::Apps => "TAB: WIN // CTRL+ENTER: ADMIN // :SYS // F5: RESCAN // ESC: HIDE",
+            Self::Apps => "TAB: WIN // CTRL+P: PIN // CTRL+ENTER: ADMIN // :SYS // ESC: HIDE",
             Self::Win => "TAB: APPS // ENTER: SWITCH // F5: REFRESH // ESC: HIDE",
             Self::Sys => "ENTER: EXECUTE // ESC: HIDE",
             Self::Calc => "ENTER: COPY & HIDE // SHIFT+ENTER: COPY & KEEP // ESC: HIDE",
@@ -387,6 +387,53 @@ impl ReplikaApp {
         self.update_filter();
     }
 
+    fn toggle_pin_selected(&mut self) {
+        if self.window_mode_active || is_system_command_query(&self.query) {
+            return;
+        }
+
+        let offset = self.quick_actions.len();
+        let Some(&item_idx) = self
+            .filtered_indices
+            .get(self.selected.saturating_sub(offset))
+        else {
+            return;
+        };
+
+        let item_name = self.items[item_idx].name.clone();
+        let now_pinned = self.history.toggle_pin(&item_name);
+        if let Err(err) = self.history.save() {
+            loggers::warn("HIS", format!("Failed to save launch history: {err}"));
+        }
+
+        if now_pinned {
+            loggers::info("PIN", format!("Pinned '{item_name}'"));
+            self.status_notice = Some(StatusNotice {
+                message: format!("PINNED // {item_name}"),
+                is_error: false,
+            });
+        } else {
+            loggers::info("PIN", format!("Unpinned '{item_name}'"));
+            self.status_notice = Some(StatusNotice {
+                message: format!("UNPINNED // {item_name}"),
+                is_error: false,
+            });
+        }
+
+        self.update_filter();
+
+        if let Some(pos) = self
+            .filtered_indices
+            .iter()
+            .position(|&idx| idx == item_idx)
+        {
+            self.selected = self.quick_actions.len() + pos;
+            self.scroll_to_selected = true;
+        }
+
+        self.trigger_border_flash(false);
+    }
+
     fn reload_index(&mut self, ctx: &egui::Context, clear_query: bool) {
         self.refresh_theme(ctx);
         if self.window_mode_active {
@@ -465,28 +512,43 @@ impl ReplikaApp {
     }
 
     fn handle_keyboard(&mut self, ctx: &egui::Context) {
-        let (escape, tab, f5, enter, elevated, keep_open, down, up, page_down, page_up, home, end) =
-            ctx.input_mut(|i| {
-                let ctrl = i.modifiers.ctrl;
-                let shift = i.modifiers.shift;
-                let empty_query = self.query.is_empty();
-                let tab_pressed = i.consume_key(egui::Modifiers::NONE, Key::Tab);
-                let enter_pressed = i.key_pressed(Key::Enter);
-                (
-                    i.key_pressed(Key::Escape),
-                    tab_pressed,
-                    i.key_pressed(Key::F5),
-                    enter_pressed,
-                    enter_pressed && ctrl,
-                    enter_pressed && shift,
-                    i.key_pressed(Key::ArrowDown),
-                    i.key_pressed(Key::ArrowUp),
-                    i.key_pressed(Key::PageDown),
-                    i.key_pressed(Key::PageUp),
-                    i.key_pressed(Key::Home) && (ctrl || empty_query),
-                    i.key_pressed(Key::End) && (ctrl || empty_query),
-                )
-            });
+        let (
+            escape,
+            tab,
+            f5,
+            pin_toggle,
+            enter,
+            elevated,
+            keep_open,
+            down,
+            up,
+            page_down,
+            page_up,
+            home,
+            end,
+        ) = ctx.input_mut(|i| {
+            let ctrl = i.modifiers.ctrl;
+            let shift = i.modifiers.shift;
+            let empty_query = self.query.is_empty();
+            let tab_pressed = i.consume_key(egui::Modifiers::NONE, Key::Tab);
+            let pin_pressed = i.consume_key(egui::Modifiers::CTRL, Key::P);
+            let enter_pressed = i.key_pressed(Key::Enter);
+            (
+                i.key_pressed(Key::Escape),
+                tab_pressed,
+                i.key_pressed(Key::F5),
+                pin_pressed,
+                enter_pressed,
+                enter_pressed && ctrl,
+                enter_pressed && shift,
+                i.key_pressed(Key::ArrowDown),
+                i.key_pressed(Key::ArrowUp),
+                i.key_pressed(Key::PageDown),
+                i.key_pressed(Key::PageUp),
+                i.key_pressed(Key::Home) && (ctrl || empty_query),
+                i.key_pressed(Key::End) && (ctrl || empty_query),
+            )
+        });
 
         if escape {
             self.border_flash_until = None;
@@ -501,6 +563,11 @@ impl ReplikaApp {
 
         if f5 {
             self.reload_index(ctx, false);
+            return;
+        }
+
+        if pin_toggle {
+            self.toggle_pin_selected();
             return;
         }
 
@@ -1105,6 +1172,7 @@ fn render_row(
     title: &str,
     description: &str,
     is_selected: bool,
+    is_pinned: bool,
     title_color: Color32,
 ) -> egui::Response {
     let row_fill = if is_selected {
@@ -1133,6 +1201,15 @@ fn render_row(
                 Vec2::new(name_w, 18.0),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
+                    if is_pinned {
+                        ui.label(
+                            RichText::new("[PIN]")
+                                .monospace()
+                                .strong()
+                                .size(10.5)
+                                .color(theme.accent),
+                        );
+                    }
                     ui.add(
                         egui::Label::new(
                             RichText::new(title).monospace().strong().color(title_color),
@@ -1393,6 +1470,7 @@ impl eframe::App for ReplikaApp {
                                     &win.title,
                                     &win.description,
                                     is_selected,
+                                    false,
                                     theme.text_primary,
                                 );
                                 if response.clicked() {
@@ -1417,17 +1495,20 @@ impl eframe::App for ReplikaApp {
                                     action.title(),
                                     action.description(),
                                     is_selected,
+                                    false,
                                     theme.accent,
                                 )
                             } else {
                                 let item_idx = self.filtered_indices[display_idx - offset];
                                 let item = &self.items[item_idx];
+                                let is_pinned = self.history.is_pinned(&item.name);
                                 render_row(
                                     ui,
                                     &theme,
                                     &item.name,
                                     &item.description,
                                     is_selected,
+                                    is_pinned,
                                     theme.text_primary,
                                 )
                             };
@@ -1503,6 +1584,7 @@ mod tests {
         assert!(ActiveMode::Calc.is_highlighted());
         assert!(ActiveMode::Web.is_highlighted());
 
+        assert!(ActiveMode::Apps.hint().contains("CTRL+P: PIN"));
         assert!(ActiveMode::Calc.hint().contains("SHIFT+ENTER"));
     }
 

@@ -12,9 +12,6 @@ Focus: keep REPLIKA blazing-fast, minimal in RAM/binary size, zero-CPU in idle, 
   - Custom aliases in config (`alias.term = wt.exe`, `alias.notes = C:\...`).
 - [ ] **Window Switcher Quick Actions**:
   - Allow closing a selected window directly from `w ` mode with `Ctrl+W` or `Delete` (`PostMessageW(..., WM_CLOSE, 0, 0)`).
-- [ ] **Frecency Decay & Pinning**:
-  - Decay older entries in `history.tsv` gradually over time so recent habits win over stale launches.
-  - Pin/unpin favorite entries to the top (`Ctrl+P`).
 - [ ] **Single-Instance Guard**:
   - Create a named Win32 mutex (`CreateMutexW`) on startup so launching `replika.exe` a second time wakes the running instance instead of spawning a duplicate tray icon and failing hotkey registration.
 - [ ] **Detect Microsoft Store Apps**
@@ -45,3 +42,6 @@ Focus: keep REPLIKA blazing-fast, minimal in RAM/binary size, zero-CPU in idle, 
 - [x] **Calculator & Quick-Action Polish**:
   - Support percentages (`200 + 15%`), hex/binary conversions (`0xff to dec`, `42 to hex`), and common unit conversions (`10 km to mi`, `72 f to c`).
   - Auto-copy result on `Enter` and dismiss immediately (with a secondary shortcut like `Shift+Enter` to copy without closing).
+- [x] **Frecency Decay & Pinning**:
+  - Decay older entries in `history.tsv` gradually over time so recent habits win over stale launches.
+  - Pin/unpin favorite entries to the top (`Ctrl+P`).

@@ -6,10 +6,13 @@ pub fn rank_items(items: &[LauncherItem], query: &str, history: &LaunchHistory) 
     if trimmed.is_empty() {
         let mut indices: Vec<usize> = (0..items.len()).collect();
         indices.sort_by(|&idx_a, &idx_b| {
+            let pinned_a = history.is_pinned(&items[idx_a].name);
+            let pinned_b = history.is_pinned(&items[idx_b].name);
             let bonus_a = history.frecency_bonus(&items[idx_a].name);
             let bonus_b = history.frecency_bonus(&items[idx_b].name);
-            bonus_b
-                .cmp(&bonus_a)
+            pinned_b
+                .cmp(&pinned_a)
+                .then_with(|| bonus_b.cmp(&bonus_a))
                 .then_with(|| items[idx_a].name_lower.cmp(&items[idx_b].name_lower))
         });
         return indices;
@@ -17,23 +20,29 @@ pub fn rank_items(items: &[LauncherItem], query: &str, history: &LaunchHistory) 
 
     let query_lower = trimmed.to_lowercase();
 
-    let mut scored: Vec<(i32, usize)> = items
+    let mut scored: Vec<(bool, i32, usize)> = items
         .iter()
         .enumerate()
         .filter_map(|(idx, item)| {
-            score_item(item, &query_lower)
-                .map(|score| (score + history.frecency_bonus(&item.name), idx))
+            score_item(item, &query_lower).map(|score| {
+                (
+                    history.is_pinned(&item.name),
+                    score + history.frecency_bonus(&item.name),
+                    idx,
+                )
+            })
         })
         .collect();
 
-    scored.sort_by(|(score_a, idx_a), (score_b, idx_b)| {
-        score_b
-            .cmp(score_a)
+    scored.sort_by(|(pinned_a, score_a, idx_a), (pinned_b, score_b, idx_b)| {
+        pinned_b
+            .cmp(pinned_a)
+            .then_with(|| score_b.cmp(score_a))
             .then_with(|| items[*idx_a].name.len().cmp(&items[*idx_b].name.len()))
             .then_with(|| items[*idx_a].name_lower.cmp(&items[*idx_b].name_lower))
     });
 
-    scored.into_iter().map(|(_, idx)| idx).collect()
+    scored.into_iter().map(|(_, _, idx)| idx).collect()
 }
 
 fn score_item(item: &LauncherItem, query_lower: &str) -> Option<i32> {
@@ -136,6 +145,25 @@ mod tests {
         let mut history = LaunchHistory::default();
         history.record_launch("Beta");
         assert_eq!(rank_items(&items, "", &history), vec![1, 0]);
+    }
+
+    #[test]
+    fn pinned_items_stay_at_top_for_empty_and_matching_queries() {
+        let items = vec![
+            make_item("Code", "IDE"),
+            make_item("Notepad", "Editor"),
+            make_item("Visual Studio Code", "Development"),
+        ];
+        let mut history = LaunchHistory::default();
+        history.record_launch("Code");
+        history.record_launch("Code");
+        history.toggle_pin("Visual Studio Code");
+
+        // Empty query puts pinned item first even with 0 launches
+        assert_eq!(rank_items(&items, "", &history), vec![2, 0, 1]);
+
+        // Matching query puts pinned match above non-pinned exact match, excluding non-matches
+        assert_eq!(rank_items(&items, "code", &history), vec![2, 0]);
     }
 
     #[test]
