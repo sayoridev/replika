@@ -23,17 +23,32 @@ const DEFAULT_CONFIG_TEMPLATE: &str = "\
 # extra_dir = %USERPROFILE%\\Desktop
 # extra_dir = C:\\Tools
 
+# Index .exe binaries found in %PATH% (default: false)
+# index_path = true
+
+# Custom command aliases (supports executables, arguments, files, folders, and URLs)
+# alias.term = wt.exe
+# alias.notes = %USERPROFILE%\\Documents\\notes.md
+
 # Custom web search prefixes (use {query} as placeholder, or omit to append at the end)
 # Built-in defaults (g, gh, yt, ddg) can also be overridden here
 # web.w = https://en.wikipedia.org/w/index.php?search={query}
 # web.rs = https://doc.rust-lang.org/std/?search={query}
 ";
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomAlias {
+    pub name: String,
+    pub target: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct AppConfig {
     pub hotkey: Option<(HotKey, String)>,
     pub extra_dirs: Vec<PathBuf>,
     pub web_searches: Vec<WebSearchEngine>,
+    pub index_path: bool,
+    pub aliases: Vec<CustomAlias>,
 }
 
 impl AppConfig {
@@ -97,8 +112,10 @@ impl AppConfig {
         loggers::info(
             "CFG",
             format!(
-                "Loaded config ({} extra dirs, {} custom web prefixes)",
+                "Loaded config ({} extra dirs, {} aliases, index_path={}, {} custom web prefixes)",
                 cfg.extra_dirs.len(),
+                cfg.aliases.len(),
+                cfg.index_path,
                 cfg.web_searches.len()
             ),
         );
@@ -123,7 +140,8 @@ impl AppConfig {
                 continue;
             };
 
-            let key = raw_key.trim().to_ascii_lowercase();
+            let raw_trimmed_key = raw_key.trim();
+            let key = raw_trimmed_key.to_ascii_lowercase();
             let val = strip_optional_quotes(raw_val.trim());
 
             if key == "hotkey" {
@@ -136,6 +154,39 @@ impl AppConfig {
                         "CFG",
                         format!("Invalid hotkey '{val}' on line {line_num}; using default"),
                     ),
+                }
+            } else if key == "index_path" {
+                match parse_bool(val) {
+                    Some(flag) => cfg.index_path = flag,
+                    None => loggers::warn(
+                        "CFG",
+                        format!("Invalid boolean '{val}' for index_path on line {line_num}"),
+                    ),
+                }
+            } else if key.starts_with("alias.") {
+                let name = raw_trimmed_key.get(6..).unwrap_or("").trim();
+                let expanded_target = expand_env_vars(val);
+                let target = expanded_target.trim();
+                if name.is_empty() || target.is_empty() {
+                    loggers::warn(
+                        "CFG",
+                        format!("Invalid alias entry on line {line_num}: '{trimmed}'"),
+                    );
+                    continue;
+                }
+
+                if let Some(existing) = cfg
+                    .aliases
+                    .iter_mut()
+                    .find(|a| a.name.eq_ignore_ascii_case(name))
+                {
+                    existing.name = name.to_string();
+                    existing.target = target.to_string();
+                } else {
+                    cfg.aliases.push(CustomAlias {
+                        name: name.to_string(),
+                        target: target.to_string(),
+                    });
                 }
             } else if key == "extra_dir" || key == "extra_dirs" {
                 for segment in val.split(';') {
@@ -182,6 +233,14 @@ impl AppConfig {
         }
 
         cfg
+    }
+}
+
+fn parse_bool(val: &str) -> Option<bool> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
     }
 }
 
@@ -393,6 +452,8 @@ mod tests {
         assert!(cfg.hotkey.is_none());
         assert!(cfg.extra_dirs.is_empty());
         assert!(cfg.web_searches.is_empty());
+        assert!(!cfg.index_path);
+        assert!(cfg.aliases.is_empty());
     }
 
     #[test]
@@ -438,5 +499,31 @@ mod tests {
         assert_eq!(cfg.web_searches[0].prefix, "rs");
         assert_eq!(cfg.web_searches[0].label, "doc.rust-lang.org");
         assert_eq!(cfg.web_searches[1].prefix, "g");
+    }
+
+    #[test]
+    fn parses_index_path_and_custom_aliases() {
+        let raw = r#"
+            index_path = true
+            alias.term = wt.exe
+            alias.Notes = C:\Docs\notes.md
+            alias.term = pwsh.exe -NoExit
+        "#;
+
+        let cfg = AppConfig::parse(raw);
+        assert!(cfg.index_path);
+        assert_eq!(
+            cfg.aliases,
+            vec![
+                CustomAlias {
+                    name: "term".to_string(),
+                    target: "pwsh.exe -NoExit".to_string(),
+                },
+                CustomAlias {
+                    name: "Notes".to_string(),
+                    target: r"C:\Docs\notes.md".to_string(),
+                },
+            ]
+        );
     }
 }

@@ -9,7 +9,7 @@ use crate::commands::{
 };
 use crate::config::AppConfig;
 use crate::history::LaunchHistory;
-use crate::indexer::load_items_with_extra_dirs;
+use crate::indexer::load_items_with_config;
 use crate::launcher::{LauncherItem, launch_item, launch_item_elevated};
 use crate::loggers::{self, LogEntry, LogLevel};
 use crate::search::rank_items;
@@ -201,7 +201,7 @@ impl ReplikaApp {
         apply_theme_style(&cc.egui_ctx, &theme);
 
         let config = AppConfig::load_or_create();
-        let items = load_items_with_extra_dirs(&config.extra_dirs);
+        let items = load_items_with_config(&config);
         loggers::info(
             "IDX",
             format!("Initial index loaded: {} entries", items.len()),
@@ -449,7 +449,7 @@ impl ReplikaApp {
 
         self.config = AppConfig::load_or_create();
         self.system.update_hotkey(self.config.hotkey.clone());
-        self.items = load_items_with_extra_dirs(&self.config.extra_dirs);
+        self.items = load_items_with_config(&self.config);
         loggers::info(
             "IDX",
             format!("Index reloaded: {} entries", self.items.len()),

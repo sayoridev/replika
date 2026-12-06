@@ -7,9 +7,6 @@ Focus: keep REPLIKA blazing-fast, minimal in RAM/binary size, zero-CPU in idle, 
 - [ ] **Clipboard History Mode (`c ` / `cb `)**:
   - Lightweight in-memory ring buffer (last 15–20 text entries) using `AddClipboardFormatListener` (event-driven, 0% CPU in idle).
   - Fuzzy search + `Enter` to paste/copy selected entry.
-- [ ] **PATH Executables & Custom Aliases**:
-  - Optional indexing of executables in `%PATH%` (gated by a config flag like `index_path = true` to avoid noise).
-  - Custom aliases in config (`alias.term = wt.exe`, `alias.notes = C:\...`).
 - [ ] **Window Switcher Quick Actions**:
   - Allow closing a selected window directly from `w ` mode with `Ctrl+W` or `Delete` (`PostMessageW(..., WM_CLOSE, 0, 0)`).
 - [ ] **Single-Instance Guard**:
@@ -45,3 +42,6 @@ Focus: keep REPLIKA blazing-fast, minimal in RAM/binary size, zero-CPU in idle, 
 - [x] **Frecency Decay & Pinning**:
   - Decay older entries in `history.tsv` gradually over time so recent habits win over stale launches.
   - Pin/unpin favorite entries to the top (`Ctrl+P`).
+- [x] **PATH Executables & Custom Aliases**:
+  - Optional indexing of executables in `%PATH%` (gated by a config flag like `index_path = true` to avoid noise).
+  - Custom aliases in config (`alias.term = wt.exe`, `alias.notes = C:\...`).
