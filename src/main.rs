@@ -14,6 +14,10 @@ mod ui;
 use eframe::egui;
 
 fn main() -> eframe::Result<()> {
+    let Some(_instance_guard) = system::SingleInstanceGuard::acquire() else {
+        return Ok(());
+    };
+
     loggers::info("SYS", "REPLIKA starting up");
 
     let options = eframe::NativeOptions {

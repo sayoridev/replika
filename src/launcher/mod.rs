@@ -13,6 +13,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub enum LaunchTarget {
     Command { program: String, args: Vec<String> },
     Shortcut(PathBuf),
+    StoreApp { aumid: String },
 }
 
 #[derive(Debug, Clone)]
@@ -111,6 +112,10 @@ pub fn launch_item(item: &LauncherItem) -> io::Result<()> {
             cmd.spawn()?;
             Ok(())
         }
+        LaunchTarget::StoreApp { aumid } => {
+            let shell_uri = format!("shell:AppsFolder\\{aumid}");
+            shell_execute_verb(OsStr::new("open"), OsStr::new(&shell_uri), None)
+        }
     }
 }
 
@@ -122,9 +127,15 @@ pub fn launch_item_elevated(item: &LauncherItem) -> io::Result<()> {
             } else {
                 Some(join_windows_args(args))
             };
-            shell_execute_runas(OsStr::new(program), params.as_deref())
+            shell_execute_verb(OsStr::new("runas"), OsStr::new(program), params.as_deref())
         }
-        LaunchTarget::Shortcut(path) => shell_execute_runas(path.as_os_str(), None),
+        LaunchTarget::Shortcut(path) => {
+            shell_execute_verb(OsStr::new("runas"), path.as_os_str(), None)
+        }
+        LaunchTarget::StoreApp { aumid } => {
+            let shell_uri = format!("shell:AppsFolder\\{aumid}");
+            shell_execute_verb(OsStr::new("runas"), OsStr::new(&shell_uri), None)
+        }
     }
 }
 
@@ -148,11 +159,11 @@ fn encode_os_wide(s: &OsStr) -> Vec<u16> {
 }
 
 #[cfg(windows)]
-fn shell_execute_runas(file: &OsStr, params: Option<&str>) -> io::Result<()> {
+fn shell_execute_verb(verb: &OsStr, file: &OsStr, params: Option<&str>) -> io::Result<()> {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-    let verb_w = encode_os_wide(OsStr::new("runas"));
+    let verb_w = encode_os_wide(verb);
     let file_w = encode_os_wide(file);
     let params_w = params.map(|p| encode_os_wide(OsStr::new(p)));
     let params_ptr = params_w.as_ref().map_or(std::ptr::null(), Vec::as_ptr);
@@ -184,10 +195,10 @@ fn shell_execute_runas(file: &OsStr, params: Option<&str>) -> io::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn shell_execute_runas(_file: &OsStr, _params: Option<&str>) -> io::Result<()> {
+fn shell_execute_verb(_verb: &OsStr, _file: &OsStr, _params: Option<&str>) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "Run as Administrator is only supported on Windows",
+        "ShellExecuteW is only supported on Windows",
     ))
 }
 

@@ -9,10 +9,6 @@ Focus: keep REPLIKA blazing-fast, minimal in RAM/binary size, zero-CPU in idle, 
   - Fuzzy search + `Enter` to paste/copy selected entry.
 - [ ] **Window Switcher Quick Actions**:
   - Allow closing a selected window directly from `w ` mode with `Ctrl+W` or `Delete` (`PostMessageW(..., WM_CLOSE, 0, 0)`).
-- [ ] **Single-Instance Guard**:
-  - Create a named Win32 mutex (`CreateMutexW`) on startup so launching `replika.exe` a second time wakes the running instance instead of spawning a duplicate tray icon and failing hotkey registration.
-- [ ] **Detect Microsoft Store Apps**
-  - Detect and launch apps installed via the Microsoft Store
 
 ## Completed
 
@@ -45,3 +41,7 @@ Focus: keep REPLIKA blazing-fast, minimal in RAM/binary size, zero-CPU in idle, 
 - [x] **PATH Executables & Custom Aliases**:
   - Optional indexing of executables in `%PATH%` (gated by a config flag like `index_path = true` to avoid noise).
   - Custom aliases in config (`alias.term = wt.exe`, `alias.notes = C:\...`).
+- [x] **Single-Instance Guard**:
+  - Create a named Win32 mutex (`CreateMutexW`) on startup so launching `replika.exe` a second time wakes the running instance instead of spawning a duplicate tray icon and failing hotkey registration.
+- [x] **Detect Microsoft Store Apps**:
+  - Detect and launch apps installed via the Microsoft Store.

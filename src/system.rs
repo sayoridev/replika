@@ -3,14 +3,15 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows_sys::Win32::Foundation::{
-    BOOL, CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HWND, LPARAM, POINT, RECT,
+    BOOL, CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, GetLastError,
+    HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
@@ -24,11 +25,12 @@ use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowW, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetCursorPos, GetSystemMetrics,
-    GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, HWND_BOTTOM, HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible,
-    LWA_ALPHA, SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW,
-    SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    CallWindowProcW, DefWindowProcW, EnumWindows, FindWindowW, GW_OWNER, GWL_EXSTYLE, GWLP_WNDPROC,
+    GetClassNameW, GetCursorPos, GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HWND_BOTTOM, HWND_TOPMOST,
+    IsIconic, IsWindow, IsWindowVisible, LWA_ALPHA, PostMessageW, SM_CXSCREEN, SM_CYSCREEN,
+    SW_RESTORE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_APP,
     WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
 };
 
@@ -42,10 +44,82 @@ const MIN_WIN_H: i32 = 300;
 const BLUR_TOGGLE_GUARD_MS: u64 = 300;
 const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const AUTOSTART_VALUE_NAME: &str = "REPLIKA";
+const INSTANCE_MUTEX_NAME: &str = "Local\\REPLIKA_SINGLE_INSTANCE_MUTEX";
+const WM_REPLIKA_WAKE: u32 = WM_APP + 0x42;
+
+type RawWndProc = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
+
+struct WakeState {
+    ctx: egui::Context,
+    visible: Arc<AtomicBool>,
+    tx: mpsc::Sender<SystemEvent>,
+}
 
 static CACHED_HWND: AtomicIsize = AtomicIsize::new(0);
+static ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+static WAKE_STATE: OnceLock<WakeState> = OnceLock::new();
 static PROCESS_START: OnceLock<Instant> = OnceLock::new();
 static LAST_BLUR_HIDE_MS: AtomicU64 = AtomicU64::new(u64::MAX);
+
+unsafe extern "system" {
+    fn CreateMutexW(
+        lp_mutex_attributes: *const std::ffi::c_void,
+        b_initial_owner: BOOL,
+        lp_name: *const u16,
+    ) -> HANDLE;
+}
+
+pub struct SingleInstanceGuard {
+    handle: HANDLE,
+}
+
+impl SingleInstanceGuard {
+    pub fn acquire() -> Option<Self> {
+        let mutex_name_w = encode_wide(INSTANCE_MUTEX_NAME);
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_name_w.as_ptr()) };
+
+        if handle.is_null() {
+            return Some(Self {
+                handle: std::ptr::null_mut(),
+            });
+        }
+
+        let last_err = unsafe { GetLastError() };
+        if last_err == ERROR_ALREADY_EXISTS {
+            unsafe {
+                CloseHandle(handle);
+            }
+            wake_existing_instance();
+            return None;
+        }
+
+        Some(Self { handle })
+    }
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+fn wake_existing_instance() {
+    for _ in 0..10 {
+        let hwnd = find_replika_hwnd();
+        if !hwnd.is_null() {
+            unsafe {
+                SetForegroundWindow(hwnd);
+                PostMessageW(hwnd, WM_REPLIKA_WAKE, 0, 0);
+            }
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SystemEvent {
@@ -82,6 +156,13 @@ impl SystemIntegration {
         let visible = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
         let active_hotkey_id = Arc::new(AtomicU64::new(u64::MAX));
+
+        let _ = WAKE_STATE.set(WakeState {
+            ctx: ctx.clone(),
+            visible: Arc::clone(&visible),
+            tx: tx.clone(),
+        });
+        install_wake_subclass();
 
         let (hotkey_manager, active_hotkey, hotkey_label) = setup_hotkey(
             ctx.clone(),
@@ -390,6 +471,48 @@ impl SystemIntegration {
             }
             SetForegroundWindow(hwnd) != 0
         }
+    }
+}
+
+fn install_wake_subclass() {
+    let hwnd = find_replika_hwnd();
+    if hwnd.is_null() {
+        return;
+    }
+
+    let current = unsafe { GetWindowLongPtrW(hwnd, GWLP_WNDPROC) };
+    let target = wake_wnd_proc as *const () as isize;
+    if current != 0 && current != target {
+        ORIG_WNDPROC.store(current, Ordering::Release);
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, target);
+        }
+    }
+}
+
+unsafe extern "system" fn wake_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_REPLIKA_WAKE {
+        if let Some(state) = WAKE_STATE.get() {
+            state.visible.store(true, Ordering::Release);
+            let _ = state.tx.send(SystemEvent::Shown);
+            set_native_visibility(true);
+            state.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            state.ctx.request_repaint();
+        }
+        return 0;
+    }
+
+    let orig = ORIG_WNDPROC.load(Ordering::Acquire);
+    if orig != 0 {
+        let proc: RawWndProc = unsafe { std::mem::transmute(orig) };
+        unsafe { CallWindowProcW(Some(proc), hwnd, msg, wparam, lparam) }
+    } else {
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 }
 
