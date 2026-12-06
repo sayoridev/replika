@@ -30,7 +30,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HWND_BOTTOM, HWND_TOPMOST,
     IsIconic, IsWindow, IsWindowVisible, LWA_ALPHA, PostMessageW, SM_CXSCREEN, SM_CYSCREEN,
     SW_RESTORE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow,
-    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_APP,
+    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_APP, WM_CLOSE,
     WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
 };
 
@@ -470,6 +470,19 @@ impl SystemIntegration {
                 ShowWindow(hwnd, SW_RESTORE);
             }
             SetForegroundWindow(hwnd) != 0
+        }
+    }
+
+    pub fn close_window(hwnd_raw: isize) -> bool {
+        if hwnd_raw == 0 {
+            return false;
+        }
+        let hwnd = hwnd_raw as HWND;
+        unsafe {
+            if IsWindow(hwnd) == 0 {
+                return false;
+            }
+            PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0
         }
     }
 }

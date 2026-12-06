@@ -47,7 +47,9 @@ impl ActiveMode {
     fn hint(self) -> &'static str {
         match self {
             Self::Apps => "TAB: WIN // CTRL+P: PIN // CTRL+ENTER: ADMIN // :SYS // ESC: HIDE",
-            Self::Win => "TAB: APPS // ENTER: SWITCH // F5: REFRESH // ESC: HIDE",
+            Self::Win => {
+                "TAB: APPS // ENTER: SWITCH // CTRL+W / DEL: CLOSE // F5: REFRESH // ESC: HIDE"
+            }
             Self::Sys => "ENTER: EXECUTE // ESC: HIDE",
             Self::Calc => "ENTER: COPY & HIDE // SHIFT+ENTER: COPY & KEEP // ESC: HIDE",
             Self::Web => "ENTER: OPEN BROWSER // ESC: HIDE",
@@ -387,6 +389,40 @@ impl ReplikaApp {
         self.update_filter();
     }
 
+    fn close_selected_window(&mut self) {
+        if !self.window_mode_active {
+            return;
+        }
+
+        let Some(&win_idx) = self.filtered_window_indices.get(self.selected) else {
+            return;
+        };
+
+        let win = self.open_windows[win_idx].clone();
+        if SystemIntegration::close_window(win.hwnd) {
+            loggers::info("WIN", format!("Sent WM_CLOSE to window '{}'", win.title));
+            self.open_windows.remove(win_idx);
+            self.update_filter();
+            self.status_notice = Some(StatusNotice {
+                message: format!("CLOSED // {}", win.title),
+                is_error: false,
+            });
+            self.trigger_border_flash(false);
+        } else {
+            loggers::warn(
+                "WIN",
+                format!("Window no longer available: '{}'", win.title),
+            );
+            self.open_windows = SystemIntegration::enumerate_open_windows();
+            self.update_filter();
+            self.status_notice = Some(StatusNotice {
+                message: format!("WINDOW UNAVAILABLE // {}", win.title),
+                is_error: true,
+            });
+            self.trigger_border_flash(true);
+        }
+    }
+
     fn toggle_pin_selected(&mut self) {
         if self.window_mode_active || is_system_command_query(&self.query) {
             return;
@@ -512,11 +548,15 @@ impl ReplikaApp {
     }
 
     fn handle_keyboard(&mut self, ctx: &egui::Context) {
+        let has_selected_window =
+            self.window_mode_active && !self.filtered_window_indices.is_empty();
+
         let (
             escape,
             tab,
             f5,
             pin_toggle,
+            close_window,
             enter,
             elevated,
             keep_open,
@@ -532,12 +572,16 @@ impl ReplikaApp {
             let empty_query = self.query.is_empty();
             let tab_pressed = i.consume_key(egui::Modifiers::NONE, Key::Tab);
             let pin_pressed = i.consume_key(egui::Modifiers::CTRL, Key::P);
+            let close_win_pressed = has_selected_window
+                && (i.consume_key(egui::Modifiers::CTRL, Key::W)
+                    || i.consume_key(egui::Modifiers::NONE, Key::Delete));
             let enter_pressed = i.key_pressed(Key::Enter);
             (
                 i.key_pressed(Key::Escape),
                 tab_pressed,
                 i.key_pressed(Key::F5),
                 pin_pressed,
+                close_win_pressed,
                 enter_pressed,
                 enter_pressed && ctrl,
                 enter_pressed && shift,
@@ -568,6 +612,11 @@ impl ReplikaApp {
 
         if pin_toggle {
             self.toggle_pin_selected();
+            return;
+        }
+
+        if close_window {
+            self.close_selected_window();
             return;
         }
 
@@ -1585,6 +1634,7 @@ mod tests {
         assert!(ActiveMode::Web.is_highlighted());
 
         assert!(ActiveMode::Apps.hint().contains("CTRL+P: PIN"));
+        assert!(ActiveMode::Win.hint().contains("CTRL+W"));
         assert!(ActiveMode::Calc.hint().contains("SHIFT+ENTER"));
     }
 
