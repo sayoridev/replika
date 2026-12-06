@@ -55,6 +55,7 @@ Focus: keep REPLIKA blazing-fast, minimal in RAM/binary size, zero-CPU in idle, 
   - Show subtle `1..9` index markers on top visible rows and launch the corresponding entry directly via `Alt+<number>`.
 - [ ] **System Uptime Command (`:uptime`)**:
   - Add `:uptime` to `:` system commands using `GetTickCount64` to display and copy current system uptime.
+- [ ] **New App icon**: just a new app icon
 
 ## Possible Features & Future Releases
 
