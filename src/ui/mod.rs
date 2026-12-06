@@ -49,7 +49,7 @@ impl ActiveMode {
             Self::Apps => "TAB: WIN // CTRL+ENTER: ADMIN // :SYS // F5: RESCAN // ESC: HIDE",
             Self::Win => "TAB: APPS // ENTER: SWITCH // F5: REFRESH // ESC: HIDE",
             Self::Sys => "ENTER: EXECUTE // ESC: HIDE",
-            Self::Calc => "ENTER: COPY RESULT // ESC: HIDE",
+            Self::Calc => "ENTER: COPY & HIDE // SHIFT+ENTER: COPY & KEEP // ESC: HIDE",
             Self::Web => "ENTER: OPEN BROWSER // ESC: HIDE",
         }
     }
@@ -465,9 +465,10 @@ impl ReplikaApp {
     }
 
     fn handle_keyboard(&mut self, ctx: &egui::Context) {
-        let (escape, tab, f5, enter, elevated, down, up, page_down, page_up, home, end) = ctx
-            .input_mut(|i| {
+        let (escape, tab, f5, enter, elevated, keep_open, down, up, page_down, page_up, home, end) =
+            ctx.input_mut(|i| {
                 let ctrl = i.modifiers.ctrl;
+                let shift = i.modifiers.shift;
                 let empty_query = self.query.is_empty();
                 let tab_pressed = i.consume_key(egui::Modifiers::NONE, Key::Tab);
                 let enter_pressed = i.key_pressed(Key::Enter);
@@ -477,6 +478,7 @@ impl ReplikaApp {
                     i.key_pressed(Key::F5),
                     enter_pressed,
                     enter_pressed && ctrl,
+                    enter_pressed && shift,
                     i.key_pressed(Key::ArrowDown),
                     i.key_pressed(Key::ArrowUp),
                     i.key_pressed(Key::PageDown),
@@ -532,11 +534,11 @@ impl ReplikaApp {
         }
 
         if enter {
-            self.execute_selected(ctx, elevated);
+            self.execute_selected(ctx, elevated, keep_open);
         }
     }
 
-    fn execute_selected(&mut self, ctx: &egui::Context, elevated: bool) {
+    fn execute_selected(&mut self, ctx: &egui::Context, elevated: bool, keep_open: bool) {
         if self.window_mode_active {
             if let Some(&win_idx) = self.filtered_window_indices.get(self.selected) {
                 let win = self.open_windows[win_idx].clone();
@@ -558,12 +560,21 @@ impl ReplikaApp {
             match action {
                 QuickAction::CopyText { value, .. } => {
                     ctx.copy_text(value.clone());
-                    loggers::info("CMD", format!("Copied value to clipboard: {value}"));
-                    self.status_notice = Some(StatusNotice {
-                        message: format!("COPIED TO CLIPBOARD // {value}"),
-                        is_error: false,
-                    });
-                    self.trigger_border_flash(false);
+                    if keep_open {
+                        loggers::info(
+                            "CMD",
+                            format!("Copied value to clipboard (kept open): {value}"),
+                        );
+                        self.status_notice = Some(StatusNotice {
+                            message: format!("COPIED TO CLIPBOARD // {value}"),
+                            is_error: false,
+                        });
+                        self.trigger_border_flash(false);
+                    } else {
+                        loggers::info("CMD", format!("Copied value to clipboard: {value}"));
+                        self.border_flash_until = None;
+                        self.system.hide_window(ctx);
+                    }
                 }
                 QuickAction::OpenUrl { url, .. } => match open_url(&url) {
                     Ok(()) => {
@@ -1302,7 +1313,7 @@ impl eframe::App for ReplikaApp {
             let input_response = ui.add_sized(
                 Vec2::new(ui.available_width(), 34.0),
                 egui::TextEdit::singleline(&mut self.query)
-                    .hint_text("Apps, 'w ' / Tab (windows), :config / :lock, math, g/gh/yt...")
+                    .hint_text("Apps, 'w '/Tab, :cmd, math/units/hex, g/gh/yt...")
                     .font(egui::TextStyle::Monospace)
                     .margin(Margin::symmetric(10, 8)),
             );
@@ -1445,8 +1456,8 @@ impl eframe::App for ReplikaApp {
             });
 
             if clicked_idx.is_some() {
-                let ctrl = ctx.input(|i| i.modifiers.ctrl);
-                self.execute_selected(ctx, ctrl);
+                let (ctrl, shift) = ctx.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
+                self.execute_selected(ctx, ctrl, shift);
             }
         });
     }
@@ -1491,6 +1502,8 @@ mod tests {
         assert!(ActiveMode::Sys.is_highlighted());
         assert!(ActiveMode::Calc.is_highlighted());
         assert!(ActiveMode::Web.is_highlighted());
+
+        assert!(ActiveMode::Calc.hint().contains("SHIFT+ENTER"));
     }
 
     #[test]
